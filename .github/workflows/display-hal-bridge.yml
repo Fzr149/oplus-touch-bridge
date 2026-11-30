@@ -10,7 +10,7 @@ jobs:
         run: |
           set -eu
           NAME=vendor.oplus.hardware.displaypanelfeature-bridge
-          mkdir -p src out/odm/bin/hw out/odm/etc/init
+          mkdir -p src out/odm/bin/hw out/odm/etc/init out/odm/etc/vintf/manifest
           cat > src/hal.c <<'EOF'
           typedef struct AIBinder AIBinder;
           typedef struct AIBinder_Class AIBinder_Class;
@@ -24,6 +24,20 @@ jobs:
               int32_t n;
               int32_t v[8];
           } slot_t;
+          typedef struct {
+              int32_t id;
+              int32_t op;
+              int32_t key;
+              unsigned n;
+          } lg_t;
+
+          struct disp_event_req {
+              uint32_t flag;
+              uint32_t disp_id;
+              uint32_t type;
+          };
+
+          static const unsigned long REG_EV = _IOW('D', 0x07, struct disp_event_req);
 
           static AIBinder_Class *(*f_define)(const char *, create_fn, destroy_fn, transact_fn);
           static AIBinder *(*f_new)(AIBinder_Class *, void *);
@@ -50,7 +64,12 @@ jobs:
           static unsigned g_gen;
           static int g_screen = 1;
           static int g_pref = 1;
-          static int budget = 400;
+          static const char *disp_path = "/dev/mi_display/disp_feature";
+          static lg_t stats[96];
+          static int nstats;
+          static int g_pw = -1;
+          static int g_evm;
+          static int evlog = 24;
           static int g_dummy;
 
           static void L(int prio, const char *fmt, ...)
@@ -153,19 +172,32 @@ jobs:
 
           static void lg(const char *op, int32_t id, int32_t r, const int32_t *v, int32_t n)
           {
-              char b[96];
-              int i, o = 0, ok;
+              char b[64];
+              int i, o = 0, show = 0, key, s = op[0] == 's';
+              unsigned c = 0;
+              key = r * 131 + (n > 0 && v ? v[0] : -1);
               pthread_mutex_lock(&smu);
-              ok = budget > 0;
-              if (ok)
-                  budget--;
+              for (i = 0; i < nstats; i++)
+                  if (stats[i].id == id && stats[i].op == s && stats[i].key == key)
+                      break;
+              if (i == nstats && nstats < 96) {
+                  stats[nstats].id = id;
+                  stats[nstats].op = s;
+                  stats[nstats].key = key;
+                  stats[nstats].n = 0;
+                  nstats++;
+              }
+              if (i < nstats) {
+                  c = ++stats[i].n;
+                  show = c == 1 || c == 100 || c == 1000 || c == 10000 || c == 100000;
+              }
               pthread_mutex_unlock(&smu);
-              if (!ok)
+              if (!show)
                   return;
               b[0] = 0;
-              for (i = 0; i < n && i < 6 && o < 80; i++)
+              for (i = 0; i < n && i < 4 && v && o < 40; i++)
                   o += snprintf(b + o, sizeof(b) - (size_t)o, "%d ", v[i]);
-              L(ANDROID_LOG_INFO, "%s %d ret %d [ %s]", op, id, r, b);
+              L(ANDROID_LOG_INFO, "%s %d ret %d [ %s] x%u", op, id, r, b, c);
           }
 
           static int pref_get(void)
@@ -179,12 +211,12 @@ jobs:
 
           static void screen_event(int on)
           {
-              if (on)
-                  doze_write(0);
               pthread_mutex_lock(&mu);
               g_screen = on;
-              g_gen++;
-              pthread_cond_signal(&cv);
+              if (!g_evm) {
+                  g_gen++;
+                  pthread_cond_signal(&cv);
+              }
               pthread_mutex_unlock(&mu);
           }
 
@@ -208,10 +240,38 @@ jobs:
               return changed;
           }
 
+          static void doze_sync(int t)
+          {
+              if (doze_read() != t)
+                  doze_write(t);
+          }
+
+          static void ev_apply(int pw, int plp, unsigned seen)
+          {
+              int p;
+              if (pw != 1 && pw != 2) {
+                  doze_sync(0);
+                  return;
+              }
+              p = pref_get();
+              if (!plp) {
+                  if (wait_ms(120, seen))
+                      return;
+                  if (doze_read() == p)
+                      doze_write(0);
+                  doze_write(p);
+              } else {
+                  doze_sync(p);
+              }
+              if (!wait_ms(500, seen))
+                  doze_sync(pref_get());
+          }
+
+
           static void *worker(void *unused)
           {
               unsigned seen = 0;
-              int on;
+              int on, evm, pw, prev = -1, plp;
               (void)unused;
               for (;;) {
                   pthread_mutex_lock(&mu);
@@ -219,9 +279,20 @@ jobs:
                       pthread_cond_wait(&cv, &mu);
                   seen = g_gen;
                   on = g_screen;
+                  evm = g_evm;
+                  pw = g_pw;
                   pthread_mutex_unlock(&mu);
-                  if (on)
+                  if (evm) {
+                      plp = prev == 1 || prev == 2;
+                      prev = pw;
+                      ev_apply(pw, plp, seen);
                       continue;
+                  }
+                  prev = -1;
+                  if (on) {
+                      doze_write(0);
+                      continue;
+                  }
                   if (wait_ms(1000, seen))
                       continue;
                   doze_write(0);
@@ -230,6 +301,94 @@ jobs:
                       continue;
                   doze_write(pref_get());
               }
+              return NULL;
+          }
+
+
+          static void power_event(int v)
+          {
+              int lp = v == 1 || v == 2;
+              pthread_mutex_lock(&mu);
+              g_pw = v;
+              if (lp)
+                  g_evm = 1;
+              if (g_evm) {
+                  g_gen++;
+                  pthread_cond_signal(&cv);
+              }
+              pthread_mutex_unlock(&mu);
+              if (evlog > 0) {
+                  evlog--;
+                  L(ANDROID_LOG_INFO, "power %d", v);
+              }
+          }
+
+          static void ev_parse(const unsigned char *b, int n)
+          {
+              uint32_t type, len;
+              int pos = 0;
+              while (pos + 13 <= n) {
+                  memcpy(&type, b + pos + 4, 4);
+                  memcpy(&len, b + pos + 8, 4);
+                  if (type == 0)
+                      power_event(b[pos + 12]);
+                  if (len < 13 || len > (uint32_t)(n - pos))
+                      break;
+                  pos += (int)len;
+              }
+          }
+
+          static void *ev_thread(void *unused)
+          {
+              struct disp_event_req rq;
+              struct pollfd p;
+              unsigned char b[1024];
+              int fd = -1, i;
+              ssize_t n;
+              (void)unused;
+              for (i = 0; i < 20; i++) {
+                  fd = open(disp_path, O_RDWR | O_CLOEXEC);
+                  if (fd >= 0)
+                      break;
+                  sleep(3);
+              }
+              if (fd < 0) {
+                  L(ANDROID_LOG_ERROR, "open %s failed: %d", disp_path, errno);
+                  return NULL;
+              }
+              memset(&rq, 0, sizeof(rq));
+              if (ioctl(fd, REG_EV, &rq) < 0) {
+                  L(ANDROID_LOG_ERROR, "register event failed: %d", errno);
+                  close(fd);
+                  return NULL;
+              }
+              L(ANDROID_LOG_INFO, "power events on");
+              p.fd = fd;
+              p.events = POLLIN;
+              for (;;) {
+                  p.revents = 0;
+                  if (poll(&p, 1, -1) < 0) {
+                      if (errno == EINTR)
+                          continue;
+                      break;
+                  }
+                  if (p.revents & (POLLERR | POLLHUP | POLLNVAL))
+                      break;
+                  memset(b, 0, sizeof(b));
+                  n = read(fd, b, sizeof(b));
+                  if (n < 0 && (errno == EINTR || errno == EAGAIN))
+                      continue;
+                  if (n <= 0)
+                      break;
+                  ev_parse(b, (int)n);
+              }
+              close(fd);
+              pthread_mutex_lock(&mu);
+              g_evm = 0;
+              g_gen++;
+              pthread_cond_signal(&cv);
+              pthread_mutex_unlock(&mu);
+              L(ANDROID_LOG_ERROR, "power events stopped");
               return NULL;
           }
 
@@ -247,15 +406,10 @@ jobs:
                   if (len < 1 || !v)
                       return -EINVAL;
                   d = doze_read();
-                  if (d == 1) {
-                      v[0] = 0;
-                      return 0;
-                  }
-                  if (d == 2) {
-                      v[0] = 1;
-                      return 0;
-                  }
-                  return -ENODATA;
+                  if (d != 1 && d != 2)
+                      d = pref_get();
+                  v[0] = d == 2;
+                  return 0;
               }
               if (id == 8) {
                   if (len < 1 || !v)
@@ -307,8 +461,9 @@ jobs:
                       return -EINVAL;
                   pthread_mutex_lock(&mu);
                   g_pref = t;
+                  g_gen++;
+                  pthread_cond_signal(&cv);
                   pthread_mutex_unlock(&mu);
-                  doze_write(t);
               }
               return 0;
           }
@@ -407,6 +562,8 @@ jobs:
                   doze_path = argv[1];
               if (argc > 2)
                   bl_dir = argv[2];
+              if (argc > 3)
+                  disp_path = argv[3];
               pthread_condattr_init(&ca);
               pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
               pthread_cond_init(&cv, &ca);
@@ -455,6 +612,7 @@ jobs:
                       pause();
               L(ANDROID_LOG_INFO, "registered %s", INST);
               pthread_create(&th, NULL, worker, NULL);
+              pthread_create(&th, NULL, ev_thread, NULL);
               if (f_max)
                   f_max(2);
               f_start();
@@ -469,19 +627,29 @@ jobs:
               group root system
               seclabel u:r:shell:s0
           EOF
+          cat > out/odm/etc/vintf/manifest/$NAME.xml <<'EOF'
+          <manifest version="1.0" type="device">
+              <hal format="aidl">
+                  <name>vendor.oplus.hardware.displaypanelfeature</name>
+                  <version>1</version>
+                  <fqname>IDisplayPanelFeature/default</fqname>
+              </hal>
+          </manifest>
+          EOF
           cat > out/live.sh <<'EOF'
           D="$(cd "$(dirname "$0")" && pwd)"
           N=vendor.oplus.hardware.displaypanelfeature-bridge
           cp "$D/odm/bin/hw/$N" /data/local/tmp/dpf
           chmod 755 /data/local/tmp/dpf
-          stop displaypanelfeature_bridge
-          umount "/odm/bin/hw/$N" 2>/dev/null
-          mount --bind /data/local/tmp/dpf "/odm/bin/hw/$N"
-          start displaypanelfeature_bridge
-          sleep 2
+          stop displaypanelfeature_bridge 2>/dev/null
+          pkill -f /data/local/tmp/dpf 2>/dev/null
+          sleep 1
+          nohup /data/local/tmp/dpf >/dev/null 2>&1 &
+          sleep 3
+          service check vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature/default
           killall system_server
           EOF
-          printf '%s\n' "odm/bin/hw/$NAME 0 2000 0755 capabilities=0x0" "odm/etc/init/$NAME.rc 0 0 0644 capabilities=0x0" > out/fs_config.txt
+          printf '%s\n' "odm/bin/hw/$NAME 0 2000 0755 capabilities=0x0" "odm/etc/init/$NAME.rc 0 0 0644 capabilities=0x0" "odm/etc/vintf/manifest/$NAME.xml 0 0 0644 capabilities=0x0" > out/fs_config.txt
           NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
           if [ ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
             NDK="$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -n1)"
@@ -493,7 +661,7 @@ jobs:
             -include stdint.h -include stdarg.h -include stdlib.h -include string.h \
             -include stdio.h -include unistd.h -include fcntl.h -include errno.h \
             -include time.h -include dirent.h -include pthread.h -include dlfcn.h \
-            -include android/log.h \
+            -include poll.h -include sys/ioctl.h -include android/log.h \
             src/hal.c -llog -o "$OUT"
           "$BIN/llvm-readelf" -h "$OUT" | grep -q AArch64
           "$BIN/llvm-readelf" -d "$OUT" | grep NEEDED
