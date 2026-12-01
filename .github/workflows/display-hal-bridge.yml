@@ -49,10 +49,16 @@ jobs:
           static int32_t (*f_rd)(const AParcel *, int32_t *);
           static int32_t (*f_wr)(AParcel *, int32_t);
           static int32_t (*f_wrstr)(AParcel *, const char *, int32_t);
+          typedef bool (*str_alloc_fn)(void *, int32_t, char **);
+          static int32_t (*f_rdstr)(const AParcel *, void *, str_alloc_fn);
 
           static const char *HASH = "39afca22ac77253421ad681eeb2bae0c6ff62c13";
           static const char *DESC = "vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature";
           static const char *INST = "vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature/default";
+          static const char *DESC_T = "vendor.oplus.hardware.touch.IOplusTouch";
+          static const char *INST_T = "vendor.oplus.hardware.touch.IOplusTouch/default";
+          static const char *HASH_T = "ef41c5fab372bb5ad6a417f606845c87cf0e9b17";
+          static const char *touch_path = "/dev/xiaomi-touch";
           static const char *doze_path = "/sys/class/mi_display/disp-DSI-0/doze_brightness";
           static const char *bl_dir = "/sys/class/backlight";
 
@@ -70,6 +76,8 @@ jobs:
           static int g_pw = -1;
           static int g_evm;
           static int evlog = 24;
+          static int g_vb;
+          static int vbud = 800;
           static int g_dummy;
 
           static void L(int prio, const char *fmt, ...)
@@ -77,6 +85,24 @@ jobs:
               va_list ap;
               va_start(ap, fmt);
               __android_log_vprint(prio, "dpf-bridge", fmt, ap);
+              va_end(ap);
+          }
+
+          static long ms_now(void)
+          {
+              struct timespec ts;
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              return (long)((ts.tv_sec * 1000L + ts.tv_nsec / 1000000L) % 100000000L);
+          }
+
+          static void V(const char *fmt, ...)
+          {
+              va_list ap;
+              if (!g_vb || vbud <= 0)
+                  return;
+              vbud--;
+              va_start(ap, fmt);
+              __android_log_vprint(ANDROID_LOG_INFO, "dpf-bridge", fmt, ap);
               va_end(ap);
           }
 
@@ -109,6 +135,7 @@ jobs:
               char b[8];
               int fd, n, e;
               ssize_t w;
+              long a = ms_now();
               fd = open(doze_path, O_WRONLY | O_CLOEXEC);
               if (fd < 0) {
                   e = errno;
@@ -122,6 +149,8 @@ jobs:
               w = write(fd, b, (size_t)n);
               e = errno;
               close(fd);
+              if (g_vb)
+                  V("t=%ld doze<-%d took %ld rb=%d", a, t, ms_now() - a, rd_int_file(doze_path));
               if (w != n) {
                   if (!warned) {
                       warned = 1;
@@ -192,12 +221,14 @@ jobs:
                   show = c == 1 || c == 100 || c == 1000 || c == 10000 || c == 100000;
               }
               pthread_mutex_unlock(&smu);
-              if (!show)
+              if (g_vb)
+                  show = 1;
+              if (!show || (g_vb && vbud-- <= 0))
                   return;
               b[0] = 0;
               for (i = 0; i < n && i < 4 && v && o < 40; i++)
                   o += snprintf(b + o, sizeof(b) - (size_t)o, "%d ", v[i]);
-              L(ANDROID_LOG_INFO, "%s %d ret %d [ %s] x%u", op, id, r, b, c);
+              L(ANDROID_LOG_INFO, "t=%ld %s %d ret %d [ %s] x%u", ms_now(), op, id, r, b, c);
           }
 
           static int pref_get(void)
@@ -218,6 +249,7 @@ jobs:
                   pthread_cond_signal(&cv);
               }
               pthread_mutex_unlock(&mu);
+              V("t=%ld screen %d evm=%d", ms_now(), on, g_evm);
           }
 
           static int wait_ms(int ms, unsigned seen)
@@ -254,6 +286,8 @@ jobs:
                   return;
               }
               p = pref_get();
+              if (g_vb)
+                  V("t=%ld apply pw=%d plp=%d rb=%d pref=%d", ms_now(), pw, plp, doze_read(), p);
               if (!plp) {
                   if (wait_ms(120, seen))
                       return;
@@ -317,21 +351,23 @@ jobs:
                   pthread_cond_signal(&cv);
               }
               pthread_mutex_unlock(&mu);
-              if (evlog > 0) {
-                  evlog--;
-                  L(ANDROID_LOG_INFO, "power %d", v);
-              }
+              if (g_vb ? vbud-- > 0 : evlog-- > 0)
+                  L(ANDROID_LOG_INFO, "t=%ld power %d evm=%d", ms_now(), v, g_evm);
           }
 
           static void ev_parse(const unsigned char *b, int n)
           {
-              uint32_t type, len;
+              uint32_t type, len, bv;
               int pos = 0;
               while (pos + 13 <= n) {
                   memcpy(&type, b + pos + 4, 4);
                   memcpy(&len, b + pos + 8, 4);
                   if (type == 0)
                       power_event(b[pos + 12]);
+                  if (type == 5 && len >= 16 && pos + 16 <= n) {
+                      memcpy(&bv, b + pos + 12, 4);
+                      V("t=%ld bl %u", ms_now(), bv);
+                  }
                   if (len < 13 || len > (uint32_t)(n - pos))
                       break;
                   pos += (int)len;
@@ -363,6 +399,10 @@ jobs:
                   return NULL;
               }
               L(ANDROID_LOG_INFO, "power events on");
+              if (g_vb) {
+                  rq.type = 5;
+                  ioctl(fd, REG_EV, &rq);
+              }
               p.fd = fd;
               p.events = POLLIN;
               for (;;) {
@@ -407,7 +447,7 @@ jobs:
                       return -EINVAL;
                   d = doze_read();
                   if (d != 1 && d != 2)
-                      d = pref_get();
+                      return -ENODATA;
                   v[0] = d == 2;
                   return 0;
               }
@@ -530,6 +570,186 @@ jobs:
               return -EBADMSG;
           }
 
+          typedef struct {
+              char *p;
+          } sbuf_t;
+
+          static pthread_mutex_t tmu = PTHREAD_MUTEX_INITIALIZER;
+          static int t_n1;
+          static int t_n21;
+          static int t_on = -1;
+          static int t_err;
+
+          static bool str_alloc(void *d, int32_t length, char **buffer)
+          {
+              sbuf_t *sb = d;
+              if (length < 1) {
+                  sb->p = NULL;
+                  *buffer = NULL;
+                  return true;
+              }
+              sb->p = malloc((size_t)length + 1);
+              *buffer = sb->p;
+              return sb->p != NULL;
+          }
+
+          static int touch_mode(int mode, int val)
+          {
+              int buf[256];
+              int fd, r;
+              fd = open(touch_path, O_RDWR | O_CLOEXEC);
+              if (fd < 0)
+                  return -errno;
+              memset(buf, 0, sizeof(buf));
+              buf[1] = mode;
+              buf[2] = val;
+              r = ioctl(fd, 0x5400, buf);
+              if (r < 0)
+                  r = -errno;
+              close(fd);
+              return r;
+          }
+
+          static void touch_apply(void)
+          {
+              int want = t_n1 != 0 || (t_n21 & 0x10002) != 0;
+              int r;
+              if (want == t_on)
+                  return;
+              r = touch_mode(14, want);
+              if (r == 0)
+                  t_on = want;
+              if (r == 0)
+                  V("t=%ld touch dt2w=%d", ms_now(), want);
+              else if (t_err++ < 8)
+                  L(ANDROID_LOG_ERROR, "touch dt2w=%d failed: %d", want, r);
+          }
+
+          static void tlog(const char *op, int32_t a0, int32_t a1, const char *str, int32_t r)
+          {
+              static unsigned long seen[48];
+              static int ns;
+              unsigned long k = 5381;
+              const char *q;
+              int i, hit = 0;
+              if (g_vb) {
+                  V("t=%ld touch %s %d %d '%s' -> %d", ms_now(), op, a0, a1, str ? str : "", r);
+                  return;
+              }
+              k = k * 33 + (unsigned char)op[0];
+              k = k * 33 + (unsigned char)op[1];
+              k = k * 33 + (unsigned)a0;
+              k = k * 33 + (unsigned)a1;
+              for (q = str; q && *q; q++)
+                  k = k * 33 + (unsigned char)*q;
+              pthread_mutex_lock(&smu);
+              for (i = 0; i < ns; i++)
+                  if (seen[i] == k)
+                      hit = 1;
+              if (!hit && ns < 48)
+                  seen[ns++] = k;
+              else
+                  hit = 1;
+              pthread_mutex_unlock(&smu);
+              if (!hit)
+                  L(ANDROID_LOG_INFO, "touch %s %d %d '%s' -> %d", op, a0, a1, str ? str : "", r);
+          }
+
+          static void twrite(int node, const char *str)
+          {
+              long v = 0;
+              if (str)
+                  v = strtol(str, NULL, (str[0] == '0' && (str[1] == 'x' || str[1] == 'X')) ? 16 : 10);
+              pthread_mutex_lock(&tmu);
+              if (node == 1) {
+                  t_n1 = v != 0;
+                  touch_apply();
+              } else if (node == 21) {
+                  t_n21 = (int)v;
+                  touch_apply();
+              }
+              pthread_mutex_unlock(&tmu);
+          }
+
+          static void tread(int node, char *buf, size_t n)
+          {
+              pthread_mutex_lock(&tmu);
+              if (node == 1)
+                  snprintf(buf, n, "%d", t_n1);
+              else if (node == 2)
+                  snprintf(buf, n, "1,540:1200,540:1200,540:1200,540:1200,540:1200,540:1200,0");
+              else if (node == 21)
+                  snprintf(buf, n, "%x", t_n21);
+              else
+                  snprintf(buf, n, "0");
+              pthread_mutex_unlock(&tmu);
+          }
+
+          static int32_t on_tx_touch(AIBinder *b, uint32_t code, const AParcel *in, AParcel *out)
+          {
+              int32_t a0 = 0, a1 = 0, r = 0;
+              int node;
+              char buf[96];
+              sbuf_t sb;
+              (void)b;
+              sb.p = NULL;
+              switch (code) {
+              case 1:
+              case 7:
+              case 8:
+              case 9:
+                  tlog(code == 1 ? "init" : (code == 7 ? "notify" : (code == 8 ? "regcb" : "unregcb")), 0, 0, NULL, 0);
+                  f_wr(out, 0);
+                  f_wr(out, 0);
+                  return 0;
+              case 2:
+                  if (f_rd(in, &a0) || f_rd(in, &a1))
+                      return -EINVAL;
+                  node = a1 ? a1 : a0;
+                  r = node == 1 || node == 2 || node == 21;
+                  tlog("support", a0, a1, NULL, r);
+                  f_wr(out, 0);
+                  f_wr(out, r);
+                  return 0;
+              case 3:
+                  if (f_rd(in, &a0) || f_rd(in, &a1))
+                      return -EINVAL;
+                  node = a1 ? a1 : a0;
+                  tread(node, buf, sizeof(buf));
+                  tlog("read", a0, a1, buf, 0);
+                  f_wr(out, 0);
+                  f_wrstr(out, buf, (int32_t)strlen(buf));
+                  return 0;
+              case 4:
+              case 5:
+              case 6:
+                  if (f_rd(in, &a0) || f_rd(in, &a1) || f_rdstr(in, &sb, str_alloc)) {
+                      free(sb.p);
+                      return -EINVAL;
+                  }
+                  node = a1 ? a1 : a0;
+                  if (code != 5)
+                      twrite(node, sb.p);
+                  r = sb.p ? (int32_t)strlen(sb.p) : 0;
+                  tlog(code == 4 ? "write" : (code == 5 ? "btinfo" : "write1"), a0, a1, sb.p, r);
+                  free(sb.p);
+                  if (code == 6)
+                      return 0;
+                  f_wr(out, 0);
+                  f_wr(out, code == 5 ? 0 : r);
+                  return 0;
+              case 0xffffff:
+                  f_wr(out, 0);
+                  f_wr(out, 2);
+                  return 0;
+              case 0xfffffe:
+                  f_wr(out, 0);
+                  f_wrstr(out, HASH_T, (int32_t)strlen(HASH_T));
+                  return 0;
+              }
+              return -EBADMSG;
+          }
+
           static void *on_create(void *args)
           {
               (void)args;
@@ -549,14 +769,35 @@ jobs:
               return p;
           }
 
+          static int reg(AIBinder_Class *c, const char *inst, int tries)
+          {
+              AIBinder *b = f_new(c, NULL);
+              int i, rc = -1;
+              if (!b) {
+                  L(ANDROID_LOG_ERROR, "binder new failed");
+                  return -1;
+              }
+              if (f_vintf)
+                  f_vintf(b);
+              for (i = 0; i < tries; i++) {
+                  rc = f_add(b, inst);
+                  if (rc == 0) {
+                      L(ANDROID_LOG_INFO, "registered %s", inst);
+                      return 0;
+                  }
+                  L(ANDROID_LOG_ERROR, "addService %s failed: %d (needs VINTF declaration)", inst, rc);
+                  sleep(2);
+              }
+              return rc;
+          }
+
           int main(int argc, char **argv)
           {
               void *h;
-              AIBinder_Class *c;
-              AIBinder *b;
+              AIBinder_Class *c, *c2;
               pthread_t th;
               pthread_condattr_t ca;
-              int i, rc = -1;
+              int ok;
 
               if (argc > 1)
                   doze_path = argv[1];
@@ -564,6 +805,8 @@ jobs:
                   bl_dir = argv[2];
               if (argc > 3)
                   disp_path = argv[3];
+              if (argc > 4)
+                  g_vb = 1;
               pthread_condattr_init(&ca);
               pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
               pthread_cond_init(&cv, &ca);
@@ -581,41 +824,30 @@ jobs:
               *(void **)&f_rd = sym(h, "AParcel_readInt32");
               *(void **)&f_wr = sym(h, "AParcel_writeInt32");
               *(void **)&f_wrstr = sym(h, "AParcel_writeString");
+              *(void **)&f_rdstr = sym(h, "AParcel_readString");
               *(void **)&f_vintf = dlsym(h, "AIBinder_markVintfStability");
               *(void **)&f_max = dlsym(h, "ABinderProcess_setThreadPoolMaxThreadCount");
-              if (!f_define || !f_new || !f_add || !f_start || !f_join || !f_rd || !f_wr || !f_wrstr)
+              if (!f_define || !f_new || !f_add || !f_start || !f_join || !f_rd || !f_wr || !f_wrstr || !f_rdstr)
                   return 1;
               if (!f_vintf)
                   L(ANDROID_LOG_ERROR, "AIBinder_markVintfStability not found");
 
               c = f_define(DESC, on_create, on_destroy, on_tx);
-              if (!c) {
+              c2 = f_define(DESC_T, on_create, on_destroy, on_tx_touch);
+              if (!c || !c2) {
                   L(ANDROID_LOG_ERROR, "class define failed");
                   return 1;
               }
-              b = f_new(c, NULL);
-              if (!b) {
-                  L(ANDROID_LOG_ERROR, "binder new failed");
-                  return 1;
-              }
-              if (f_vintf)
-                  f_vintf(b);
-              for (i = 0; i < 10; i++) {
-                  rc = f_add(b, INST);
-                  if (rc == 0)
-                      break;
-                  L(ANDROID_LOG_ERROR, "addService %s failed: %d (needs VINTF declaration)", INST, rc);
-                  sleep(2);
-              }
-              if (rc != 0)
-                  for (;;)
-                      pause();
-              L(ANDROID_LOG_INFO, "registered %s", INST);
+              ok = reg(c, INST, 10) == 0;
               pthread_create(&th, NULL, worker, NULL);
               pthread_create(&th, NULL, ev_thread, NULL);
               if (f_max)
                   f_max(2);
               f_start();
+              ok += reg(c2, INST_T, 5) == 0;
+              if (!ok)
+                  for (;;)
+                      pause();
               f_join();
               return 0;
           }
@@ -636,20 +868,31 @@ jobs:
               </hal>
           </manifest>
           EOF
+          cat > out/odm/etc/vintf/manifest/$NAME-touch.xml <<'EOF'
+          <manifest version="1.0" type="device">
+              <hal format="aidl">
+                  <name>vendor.oplus.hardware.touch</name>
+                  <version>2</version>
+                  <fqname>IOplusTouch/default</fqname>
+              </hal>
+          </manifest>
+          EOF
           cat > out/live.sh <<'EOF'
           D="$(cd "$(dirname "$0")" && pwd)"
           N=vendor.oplus.hardware.displaypanelfeature-bridge
           cp "$D/odm/bin/hw/$N" /data/local/tmp/dpf
           chmod 755 /data/local/tmp/dpf
+          logcat -c
           stop displaypanelfeature_bridge 2>/dev/null
           pkill -f /data/local/tmp/dpf 2>/dev/null
           sleep 1
-          nohup /data/local/tmp/dpf >/dev/null 2>&1 &
+          nohup /data/local/tmp/dpf /sys/class/mi_display/disp-DSI-0/doze_brightness /sys/class/backlight /dev/mi_display/disp_feature v >/dev/null 2>&1 &
           sleep 3
           service check vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature/default
+          service check vendor.oplus.hardware.touch.IOplusTouch/default
           killall system_server
           EOF
-          printf '%s\n' "odm/bin/hw/$NAME 0 2000 0755 capabilities=0x0" "odm/etc/init/$NAME.rc 0 0 0644 capabilities=0x0" "odm/etc/vintf/manifest/$NAME.xml 0 0 0644 capabilities=0x0" > out/fs_config.txt
+          printf '%s\n' "odm/bin/hw/$NAME 0 2000 0755 capabilities=0x0" "odm/etc/init/$NAME.rc 0 0 0644 capabilities=0x0" "odm/etc/vintf/manifest/$NAME.xml 0 0 0644 capabilities=0x0" "odm/etc/vintf/manifest/$NAME-touch.xml 0 0 0644 capabilities=0x0" > out/fs_config.txt
           NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
           if [ ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
             NDK="$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -n1)"
@@ -661,7 +904,7 @@ jobs:
             -include stdint.h -include stdarg.h -include stdlib.h -include string.h \
             -include stdio.h -include unistd.h -include fcntl.h -include errno.h \
             -include time.h -include dirent.h -include pthread.h -include dlfcn.h \
-            -include poll.h -include sys/ioctl.h -include android/log.h \
+            -include poll.h -include sys/ioctl.h -include stdbool.h -include android/log.h \
             src/hal.c -llog -o "$OUT"
           "$BIN/llvm-readelf" -h "$OUT" | grep -q AArch64
           "$BIN/llvm-readelf" -d "$OUT" | grep NEEDED
