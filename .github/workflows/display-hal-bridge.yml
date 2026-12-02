@@ -70,6 +70,14 @@ jobs:
           static unsigned g_gen;
           static int g_screen = 1;
           static int g_pref = 1;
+          static int g_pset;
+          static int g_lastbl;
+          static int g_pick;
+          static int g_scn;
+          static int g_kfd = -1;
+          static int dw_log;
+          static int tlcnt;
+          static __thread long g_wus;
           static const char *disp_path = "/dev/mi_display/disp_feature";
           static lg_t stats[96];
           static int nstats;
@@ -153,6 +161,7 @@ jobs:
               char b[8];
               int fd, n, e;
               ssize_t w;
+              struct timespec t1, t2;
               long a = ms_now();
               fd = open(doze_path, O_WRONLY | O_CLOEXEC);
               if (fd < 0) {
@@ -164,11 +173,16 @@ jobs:
                   return -e;
               }
               n = snprintf(b, sizeof(b), "%d\n", t);
+              clock_gettime(CLOCK_MONOTONIC, &t1);
               w = write(fd, b, (size_t)n);
               e = errno;
+              clock_gettime(CLOCK_MONOTONIC, &t2);
+              g_wus = (long)(t2.tv_sec - t1.tv_sec) * 1000000L + (t2.tv_nsec - t1.tv_nsec) / 1000L;
               close(fd);
-              if (g_vb)
-                  V("t=%ld doze<-%d took %ld rb=%d", a, t, ms_now() - a, rd_int_file(doze_path));
+              if (dw_log < 30) {
+                  dw_log++;
+                  L(ANDROID_LOG_INFO, "t=%ld doze<-%d us=%ld rb=%d", a, t, g_wus, rd_int_file(doze_path));
+              }
               if (w != n) {
                   if (!warned) {
                       warned = 1;
@@ -249,6 +263,29 @@ jobs:
               L(ANDROID_LOG_INFO, "t=%ld %s %d ret %d [ %s] x%u", ms_now(), op, id, r, b, c);
           }
 
+          static int bl_read(void)
+          {
+              char p[300];
+              snprintf(p, sizeof(p), "%s/panel0-backlight/brightness", bl_dir);
+              return rd_int_file(p);
+          }
+
+          static int pref_pick(void)
+          {
+              int b = bl_read(), m = maxbl_read(), p;
+              pthread_mutex_lock(&mu);
+              if (b > 0)
+                  g_lastbl = b;
+              b = g_lastbl;
+              if (!g_pset && b > 0 && m > 0)
+                  g_pref = b * 100 < m * 10 ? 2 : 1;
+              p = g_pref;
+              pthread_mutex_unlock(&mu);
+              if (g_pick++ < 12)
+                  L(ANDROID_LOG_INFO, "t=%ld pref=%d bl=%d/%d set=%d", ms_now(), p, b, m, g_pset);
+              return p;
+          }
+
           static int pref_get(void)
           {
               int p;
@@ -258,16 +295,44 @@ jobs:
               return p;
           }
 
+          static void *tl_thread(void *arg)
+          {
+              static const int at[13] = {0, 50, 100, 150, 200, 300, 400, 600, 800, 1000, 1500, 2000, 3000};
+              char b[200];
+              int i, o = 0, d, v, on = (int)(intptr_t)arg;
+              long t0 = ms_now(), t;
+              b[0] = 0;
+              for (i = 0; i < 13; i++) {
+                  t = at[i] - (ms_now() - t0);
+                  if (t > 0)
+                      usleep((useconds_t)t * 1000);
+                  d = doze_read();
+                  v = bl_read();
+                  o += snprintf(b + o, sizeof(b) - (size_t)o, "%d/%d ", d, v);
+              }
+              L(ANDROID_LOG_INFO, "tl scr=%d t0=%ld doze/bl: %s", on, t0, b);
+              return NULL;
+          }
+
           static void screen_event(int on)
           {
+              uint64_t one = 1;
+              pthread_t th;
+              int chg;
               pthread_mutex_lock(&mu);
+              chg = !g_scn || g_screen != on;
+              g_scn = 1;
               g_screen = on;
-              if (!g_evm) {
+              if (chg && !g_evm) {
                   g_gen++;
                   pthread_cond_signal(&cv);
               }
               pthread_mutex_unlock(&mu);
-              V("t=%ld screen %d evm=%d", ms_now(), on, g_evm);
+              if (chg && g_kfd >= 0 && write(g_kfd, &one, sizeof(one)) < 0)
+                  V("t=%ld kfd write failed", ms_now());
+              if (chg && tlcnt++ < 10 && pthread_create(&th, NULL, tl_thread, (void *)(intptr_t)on) == 0)
+                  pthread_detach(th);
+              V("t=%ld screen %d evm=%d chg=%d", ms_now(), on, g_evm, chg);
           }
 
           static int wait_ms(int ms, unsigned seen)
@@ -303,7 +368,7 @@ jobs:
                   doze_sync(0);
                   return;
               }
-              p = pref_get();
+              p = pref_pick();
               if (g_vb)
                   V("t=%ld apply pw=%d plp=%d rb=%d pref=%d", ms_now(), pw, plp, doze_read(), p);
               if (!plp) {
@@ -323,7 +388,7 @@ jobs:
           static void *worker(void *unused)
           {
               unsigned seen = 0;
-              int on, evm, pw, prev = -1, plp;
+              int on, evm, pw, prev = -1, plp, pf;
               (void)unused;
               for (;;) {
                   pthread_mutex_lock(&mu);
@@ -342,16 +407,25 @@ jobs:
                   }
                   prev = -1;
                   if (on) {
+                      if (wait_ms(350, seen))
+                          continue;
                       doze_write(0);
+                      pref_pick();
                       continue;
                   }
-                  if (wait_ms(1000, seen))
+                  pf = pref_pick();
+                  if (wait_ms(300, seen))
                       continue;
-                  doze_write(0);
-                  doze_write(pref_get());
-                  if (wait_ms(1500, seen))
+                  if (doze_read() != 0)
+                      doze_write(0);
+                  doze_write(pf);
+                  if (g_wus >= 1500)
                       continue;
-                  doze_write(pref_get());
+                  if (wait_ms(700, seen))
+                      continue;
+                  if (doze_read() != 0)
+                      doze_write(0);
+                  doze_write(pf);
               }
               return NULL;
           }
@@ -392,30 +466,49 @@ jobs:
               }
           }
 
+          static int ev_try(const char *path, int quiet)
+          {
+              struct disp_event_req rq;
+              int fd = open(path, O_RDWR | O_CLOEXEC);
+              int e;
+              if (fd < 0)
+                  return -errno;
+              memset(&rq, 0, sizeof(rq));
+              if (ioctl(fd, REG_EV, &rq) < 0) {
+                  e = errno;
+                  close(fd);
+                  if (!quiet)
+                      L(ANDROID_LOG_ERROR, "register event on %s failed: %d", path, e);
+                  return -e;
+              }
+              L(ANDROID_LOG_INFO, "power node %s", path);
+              return fd;
+          }
+
           static void *ev_thread(void *unused)
           {
               struct disp_event_req rq;
               struct pollfd p;
               unsigned char b[1024];
-              int fd = -1, i;
+              const char *cand[4];
+              int fd = -1, i, k;
               ssize_t n;
               (void)unused;
-              for (i = 0; i < 20; i++) {
-                  fd = open(disp_path, O_RDWR | O_CLOEXEC);
-                  if (fd >= 0)
-                      break;
-                  sleep(3);
+              cand[0] = disp_path;
+              cand[1] = "/dev/disp_feature";
+              cand[2] = "/dev/mi_display/disp-DSI-0";
+              cand[3] = "/dev/disp-DSI-0";
+              for (i = 0; i < 20 && fd < 0; i++) {
+                  for (k = 0; k < 4 && fd < 0; k++)
+                      fd = ev_try(cand[k], i != 0);
+                  if (fd < 0)
+                      sleep(3);
               }
               if (fd < 0) {
-                  L(ANDROID_LOG_ERROR, "open %s failed: %d", disp_path, errno);
+                  L(ANDROID_LOG_ERROR, "no power event node: last err %d", -fd);
                   return NULL;
               }
               memset(&rq, 0, sizeof(rq));
-              if (ioctl(fd, REG_EV, &rq) < 0) {
-                  L(ANDROID_LOG_ERROR, "register event failed: %d", errno);
-                  close(fd);
-                  return NULL;
-              }
               L(ANDROID_LOG_INFO, "power events on");
               if (g_vb) {
                   rq.type = 5;
@@ -519,6 +612,7 @@ jobs:
                       return -EINVAL;
                   pthread_mutex_lock(&mu);
                   g_pref = t;
+                  g_pset = 1;
                   g_gen++;
                   pthread_cond_signal(&cv);
                   pthread_mutex_unlock(&mu);
@@ -838,28 +932,185 @@ jobs:
               (void)data;
           }
 
+          struct tp_st {
+              int down, moved, slot, multi, x0, y0, lx, ly;
+              long td, tl;
+          };
+
+          static long k_last = -100000;
+          static int k_tcnt;
+
+          static int dark_now(void)
+          {
+              int r;
+              pthread_mutex_lock(&mu);
+              r = !g_screen;
+              pthread_mutex_unlock(&mu);
+              return r;
+          }
+
           static void wake_screen(void)
           {
               if (system("cmd input keyevent 224 >/dev/null 2>&1 &") < 0)
                   L(ANDROID_LOG_ERROR, "wake relay failed: %d", errno);
           }
 
+          static void *wake_fb(void *unused)
+          {
+              (void)unused;
+              usleep(450000);
+              if (dark_now())
+                  wake_screen();
+              return NULL;
+          }
+
+          static void wake_later(void)
+          {
+              pthread_t th;
+              if (pthread_create(&th, NULL, wake_fb, NULL) == 0)
+                  pthread_detach(th);
+          }
+
+          static void inject_wake(int f)
+          {
+              struct input_event e[4];
+              memset(e, 0, sizeof(e));
+              e[0].type = EV_KEY;
+              e[0].code = KEY_WAKEUP;
+              e[0].value = 1;
+              e[1].type = EV_SYN;
+              e[2].type = EV_KEY;
+              e[2].code = KEY_WAKEUP;
+              e[3].type = EV_SYN;
+              if (f >= 0 && write(f, e, sizeof(e)) == (ssize_t)sizeof(e))
+                  L(ANDROID_LOG_INFO, "t=%ld wake injected", ms_now());
+              else
+                  L(ANDROID_LOG_ERROR, "t=%ld wake inject failed: %d", ms_now(), errno);
+              wake_later();
+          }
+
+          static void kmask(int f, int dark)
+          {
+              unsigned char mk[96], ab[8];
+              struct input_mask im;
+              memset(mk, 0xff, sizeof(mk));
+              memset(mk + 32, 0, 12);
+              if (dark)
+                  mk[BTN_TOUCH / 8] |= 1 << (BTN_TOUCH % 8);
+              im.type = EV_KEY;
+              im.codes_size = sizeof(mk);
+              im.codes_ptr = (uintptr_t)mk;
+              ioctl(f, EVIOCSMASK, &im);
+              memset(ab, 0, sizeof(ab));
+              if (dark) {
+                  ab[ABS_MT_SLOT / 8] |= 1 << (ABS_MT_SLOT % 8);
+                  ab[ABS_MT_POSITION_X / 8] |= 1 << (ABS_MT_POSITION_X % 8);
+                  ab[ABS_MT_POSITION_Y / 8] |= 1 << (ABS_MT_POSITION_Y % 8);
+                  ab[ABS_MT_TRACKING_ID / 8] |= 1 << (ABS_MT_TRACKING_ID % 8);
+              }
+              im.type = EV_ABS;
+              im.codes_size = sizeof(ab);
+              im.codes_ptr = (uintptr_t)ab;
+              ioctl(f, EVIOCSMASK, &im);
+          }
+
+          static void tp_down(struct tp_st *s)
+          {
+              if (s->down)
+                  return;
+              s->down = 1;
+              s->moved = 0;
+              s->x0 = -1;
+              s->y0 = -1;
+              s->td = ms_now();
+          }
+
+          static void tp_up(struct tp_st *s, int f)
+          {
+              long now = ms_now();
+              long dur = now - s->td;
+              int ok;
+              if (!s->down)
+                  return;
+              s->down = 0;
+              ok = !s->multi && !s->moved && s->x0 >= 0 && s->y0 >= 0 && dur >= 0 && dur <= 350;
+              s->multi = 0;
+              if (!ok)
+                  return;
+              if (s->tl && now >= s->tl && now - s->tl <= 450 && abs(s->x0 - s->lx) <= 250 && abs(s->y0 - s->ly) <= 250) {
+                  s->tl = 0;
+                  if (k_tcnt < 60) {
+                      k_tcnt++;
+                      L(ANDROID_LOG_INFO, "t=%ld dtap %d,%d", now, s->x0, s->y0);
+                  }
+                  if (now < k_last || now - k_last > 700) {
+                      k_last = now;
+                      inject_wake(f);
+                  }
+                  return;
+              }
+              s->tl = now;
+              s->lx = s->x0;
+              s->ly = s->y0;
+              if (k_tcnt < 60) {
+                  k_tcnt++;
+                  L(ANDROID_LOG_INFO, "t=%ld tap %d,%d dur=%ld", now, s->x0, s->y0, dur);
+              }
+          }
+
+          static void tp_abs(struct tp_st *s, const struct input_event *e, int f)
+          {
+              int v = e->value;
+              if (e->code == ABS_MT_SLOT) {
+                  s->slot = v;
+                  return;
+              }
+              if (e->code == ABS_MT_TRACKING_ID) {
+                  if (s->slot != 0) {
+                      if (v >= 0)
+                          s->multi = 1;
+                      return;
+                  }
+                  if (v >= 0)
+                      tp_down(s);
+                  else
+                      tp_up(s, f);
+                  return;
+              }
+              if (s->slot != 0 || !s->down)
+                  return;
+              if (e->code == ABS_MT_POSITION_X) {
+                  if (s->x0 < 0)
+                      s->x0 = v;
+                  else if (abs(v - s->x0) > 60)
+                      s->moved = 1;
+              } else if (e->code == ABS_MT_POSITION_Y) {
+                  if (s->y0 < 0)
+                      s->y0 = v;
+                  else if (abs(v - s->y0) > 60)
+                      s->moved = 1;
+              }
+          }
+
           static void *key_thread(void *unused)
           {
-              struct pollfd p[6];
+              struct pollfd p[7];
+              struct tp_st st[6];
               char nm[6][48];
               char ks[96], path[32];
-              unsigned char kb[96], ab[8], mk[96];
-              struct input_mask im;
+              unsigned char kb[96], ab[8];
               struct input_event ev[32];
+              uint64_t c64;
               ssize_t len;
-              long last = -100000, now;
-              int n = 0, i, j, k, f, o, cnt = 0;
+              long now;
+              int n = 0, i, j, k, f, o, cnt = 0, d;
               (void)unused;
               for (k = 0; k < 20 && n == 0; k++) {
                   for (i = 0; i < 40 && n < 6; i++) {
                       snprintf(path, sizeof(path), "/dev/input/event%d", i);
-                      f = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+                      f = open(path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+                      if (f < 0)
+                          f = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
                       if (f < 0)
                           continue;
                       memset(ab, 0, sizeof(ab));
@@ -878,17 +1129,9 @@ jobs:
                           if (((kb[j / 8] >> (j % 8)) & 1) && (j < 256 || j >= 352))
                               o += snprintf(ks + o, sizeof(ks) - (size_t)o, "%d ", j);
                       L(ANDROID_LOG_INFO, "touch ev %s '%s' keys %s", path, nm[n], ks);
-                      memset(mk, 0xff, sizeof(mk));
-                      memset(mk + 32, 0, 12);
-                      im.type = EV_KEY;
-                      im.codes_size = sizeof(mk);
-                      im.codes_ptr = (uintptr_t)mk;
-                      ioctl(f, EVIOCSMASK, &im);
-                      memset(ab, 0, sizeof(ab));
-                      im.type = EV_ABS;
-                      im.codes_size = sizeof(ab);
-                      im.codes_ptr = (uintptr_t)ab;
-                      ioctl(f, EVIOCSMASK, &im);
+                      kmask(f, dark_now());
+                      memset(&st[n], 0, sizeof(st[n]));
+                      st[n].x0 = -1;
                       p[n].fd = f;
                       n++;
                   }
@@ -904,10 +1147,24 @@ jobs:
                       p[i].events = POLLIN;
                       p[i].revents = 0;
                   }
-                  if (poll(p, (nfds_t)n, -1) < 0) {
+                  p[n].fd = g_kfd;
+                  p[n].events = POLLIN;
+                  p[n].revents = 0;
+                  if (poll(p, (nfds_t)(n + 1), -1) < 0) {
                       if (errno == EINTR)
                           continue;
                       break;
+                  }
+                  if (g_kfd >= 0 && (p[n].revents & POLLIN)) {
+                      if (read(g_kfd, &c64, sizeof(c64)) < 0)
+                          c64 = 0;
+                      d = dark_now();
+                      for (i = 0; i < n; i++) {
+                          if (p[i].fd >= 0)
+                              kmask(p[i].fd, d);
+                          memset(&st[i], 0, sizeof(st[i]));
+                          st[i].x0 = -1;
+                      }
                   }
                   for (i = 0; i < n; i++) {
                       if (p[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
@@ -920,21 +1177,96 @@ jobs:
                       len = read(p[i].fd, ev, sizeof(ev));
                       if (len <= 0)
                           continue;
+                      d = dark_now();
                       for (j = 0; j < (int)(len / (ssize_t)sizeof(ev[0])); j++) {
-                          if (ev[j].type != EV_KEY || ev[j].value != 1)
+                          if (ev[j].type == EV_ABS) {
+                              if (d)
+                                  tp_abs(&st[i], &ev[j], p[i].fd);
+                              continue;
+                          }
+                          if (ev[j].type != EV_KEY)
+                              continue;
+                          if (ev[j].code == BTN_TOUCH) {
+                              if (!d)
+                                  continue;
+                              if (ev[j].value == 1)
+                                  tp_down(&st[i]);
+                              else if (ev[j].value == 0)
+                                  tp_up(&st[i], p[i].fd);
+                              continue;
+                          }
+                          if (ev[j].value != 1)
                               continue;
                           if (cnt < 80) {
                               cnt++;
-                              L(ANDROID_LOG_INFO, "t=%ld key %d %s", ms_now(), ev[j].code, nm[i]);
+                              L(ANDROID_LOG_INFO, "t=%ld key %d %s dark=%d", ms_now(), ev[j].code, nm[i], d);
                           }
                           now = ms_now();
-                          if (ev[j].code == KEY_WAKEUP && (now < last || now - last > 700)) {
-                              last = now;
-                              wake_screen();
+                          if (ev[j].code == KEY_WAKEUP && (now < k_last || now - k_last > 700)) {
+                              k_last = now;
+                              wake_later();
                           }
                       }
                   }
               }
+              return NULL;
+          }
+
+          static void dump_dir(const char *path)
+          {
+              DIR *d = opendir(path);
+              struct dirent *e;
+              char b[160];
+              int o = 0;
+              if (!d) {
+                  L(ANDROID_LOG_INFO, "dir %s errno %d", path, errno);
+                  return;
+              }
+              b[0] = 0;
+              while ((e = readdir(d)) != NULL) {
+                  if (e->d_name[0] == '.')
+                      continue;
+                  if (o + (int)strlen(e->d_name) + 2 >= (int)sizeof(b)) {
+                      L(ANDROID_LOG_INFO, "dir %s: %s", path, b);
+                      o = 0;
+                      b[0] = 0;
+                  }
+                  o += snprintf(b + o, sizeof(b) - (size_t)o, "%s ", e->d_name);
+              }
+              closedir(d);
+              if (o)
+                  L(ANDROID_LOG_INFO, "dir %s: %s", path, b);
+          }
+
+          static void dump_cmd(const char *tag, const char *cmd, int max)
+          {
+              FILE *f = popen(cmd, "r");
+              char b[200];
+              int n = 0;
+              size_t l;
+              if (!f)
+                  return;
+              while (n < max && fgets(b, sizeof(b), f)) {
+                  l = strlen(b);
+                  while (l && (b[l - 1] == 10 || b[l - 1] == 13))
+                      b[--l] = 0;
+                  L(ANDROID_LOG_INFO, "%s: %s", tag, b);
+                  n++;
+              }
+              pclose(f);
+          }
+
+          static void *diag_thread(void *unused)
+          {
+              (void)unused;
+              sleep(25);
+              dump_dir("/dev/mi_display");
+              dump_dir("/sys/class/mi_display/disp-DSI-0");
+              dump_dir("/sys/class/touch/touch_dev");
+              dump_dir("/sys/class/backlight");
+              dump_cmd("dev", "ls /dev 2>/dev/null | grep -iE 'disp|mi_|xiaomi|touch'", 12);
+              dump_cmd("prop", "getprop 2>/dev/null | grep -iE 'aod|doze'", 14);
+              dump_cmd("proc", "ps -A -o PID,ARGS 2>/dev/null | grep -iE 'aod|doze' | grep -v grep", 6);
               return NULL;
           }
 
@@ -987,6 +1319,7 @@ jobs:
               fd = open("/data/local/tmp/dpf-diag.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
               if (fd >= 0)
                   close(fd);
+              g_kfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
               pthread_condattr_init(&ca);
               pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
               pthread_cond_init(&cv, &ca);
@@ -1022,6 +1355,7 @@ jobs:
               pthread_create(&th, NULL, worker, NULL);
               pthread_create(&th, NULL, ev_thread, NULL);
               pthread_create(&th, NULL, key_thread, NULL);
+              pthread_create(&th, NULL, diag_thread, NULL);
               if (f_max)
                   f_max(2);
               f_start();
@@ -1087,6 +1421,7 @@ jobs:
             -include time.h -include dirent.h -include pthread.h -include dlfcn.h \
             -include poll.h -include sys/ioctl.h -include stdbool.h -include android/log.h \
             -include linux/input.h \
+            -include sys/eventfd.h \
             src/hal.c -llog -o "$OUT"
           "$BIN/llvm-readelf" -h "$OUT" | grep -q AArch64
           "$BIN/llvm-readelf" -d "$OUT" | grep NEEDED
