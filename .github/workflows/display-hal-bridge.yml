@@ -1,1380 +1,375 @@
-name: Display HAL Bridge
+name: display-hal-bridge
+
 on:
   push:
   workflow_dispatch:
+
 jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
       - name: Build
         run: |
-          set -eu
-          NAME=vendor.oplus.hardware.displaypanelfeature-bridge
-          mkdir -p src out/odm/bin/hw out/odm/etc/init out/odm/etc/vintf/manifest
-          cat > src/hal.c <<'EOF'
-          typedef struct AIBinder AIBinder;
-          typedef struct AIBinder_Class AIBinder_Class;
-          typedef struct AParcel AParcel;
-          typedef void *(*create_fn)(void *);
-          typedef void (*destroy_fn)(void *);
-          typedef int32_t (*transact_fn)(AIBinder *, uint32_t, const AParcel *, AParcel *);
+          set -e
+          mkdir -p out/odm/bin/hw out/odm/etc/init out/odm/etc/vintf/manifest
+          cat > dpf.c <<'EOF'
+          static const char *kDesc = "vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature";
+          static const char *kService = "vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature/default";
+          static const char *kHash = "39afca22ac77253421ad681eeb2bae0c6ff62c13";
+          static const char *kState = "debug.tracing.screen_state";
+          static const char *kPanelInfo = "/sys/class/mi_display/disp-DSI-0/panel_info";
+          static const char *kCellId = "/sys/class/mi_display/disp-DSI-0/cell_id";
+          static const char *kFps = "/sys/class/mi_display/disp-DSI-0/dynamic_fps";
+          static const char *kDoze = "/sys/class/mi_display/disp-DSI-0/doze_brightness";
+          static const char *kParam = "/sys/class/mi_display/disp-DSI-0/disp_param";
+          static const char *kBright = "/sys/class/backlight/panel0-backlight/brightness";
+          static const char *kMax = "/sys/class/backlight/panel0-backlight/max_brightness";
+          static const char *kModes = "/sys/class/drm/card0-DSI-1/modes";
+          static const char *kDpms = "/sys/class/drm/card0-DSI-1/dpms";
 
-          typedef struct {
-              int32_t id;
-              int32_t n;
-              int32_t v[8];
-          } slot_t;
-          typedef struct {
-              int32_t id;
-              int32_t op;
-              int32_t key;
-              unsigned n;
-          } lg_t;
-
-          struct disp_event_req {
-              uint32_t flag;
-              uint32_t disp_id;
-              uint32_t type;
+          enum {
+              F_SEED = 4, F_AOD = 7, F_MAX = 8, F_PANEL_INFO = 9, F_SERIAL = 11, F_HBM = 12, F_POWER = 18,
+              F_SAU = 20, F_BLANK = 24, F_BRIGHT = 29, F_MAX_ALT = 30, F_MAX_LCD = 33, F_PANEL_NAME = 70,
+              F_PANEL_TYPE = 214, F_AOD_CAPS = 217, F_BTBSN = 229, F_FPS = 233, F_MAX_NORMAL = 247,
+              F_DC = 23, F_SPR = 25, F_CORNER = 26, F_CORNER_EXT = 32, F_VIDEO_MODE = 193,
+              P_HBM = 1, P_FLAT = 6, P_DC = 8, P_SPR = 15, P_CORNER = 21, NPARAM = 32,
+              NFEAT = 512, NVAL = 16, NREQ = 128
           };
 
-          static const unsigned long REG_EV = _IOW('D', 0x07, struct disp_event_req);
+          struct vec { int32_t len; int32_t d[NREQ]; };
 
-          static AIBinder_Class *(*f_define)(const char *, create_fn, destroy_fn, transact_fn);
-          static AIBinder *(*f_new)(AIBinder_Class *, void *);
-          static void (*f_vintf)(AIBinder *);
-          static int32_t (*f_add)(AIBinder *, const char *);
-          static void (*f_start)(void);
-          static void (*f_join)(void);
-          static void (*f_max)(uint32_t);
-          static int32_t (*f_rd)(const AParcel *, int32_t *);
-          static int32_t (*f_wr)(AParcel *, int32_t);
-          static int32_t (*f_wrstr)(AParcel *, const char *, int32_t);
-          typedef bool (*str_alloc_fn)(void *, int32_t, char **);
-          static int32_t (*f_rdstr)(const AParcel *, void *, str_alloc_fn);
+          static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+          static int32_t cache[NFEAT][NVAL];
+          static int cache_n[NFEAT];
+          static int want[NPARAM];
+          static unsigned char seen[3][NFEAT];
 
-          static const char *HASH = "39afca22ac77253421ad681eeb2bae0c6ff62c13";
-          static const char *DESC = "vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature";
-          static const char *INST = "vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature/default";
-          static const char *DESC_T = "vendor.oplus.hardware.touch.IOplusTouch";
-          static const char *INST_T = "vendor.oplus.hardware.touch.IOplusTouch/default";
-          static const char *HASH_T = "ef41c5fab372bb5ad6a417f606845c87cf0e9b17";
-          static const char *touch_path = "/dev/xiaomi-touch";
-          static const char *doze_path = "/sys/class/mi_display/disp-DSI-0/doze_brightness";
-          static const char *bl_dir = "/sys/class/backlight";
-
-          static slot_t slots[32];
-          static int nslots;
-          static pthread_mutex_t smu = PTHREAD_MUTEX_INITIALIZER;
-          static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-          static pthread_cond_t cv;
-          static unsigned g_gen;
-          static int g_screen = 1;
-          static int g_pref = 1;
-          static int g_pset;
-          static int g_lastbl;
-          static int g_pick;
-          static int g_scn;
-          static int g_kfd = -1;
-          static int dw_log;
-          static int tlcnt;
-          static __thread long g_wus;
-          static const char *disp_path = "/dev/mi_display/disp_feature";
-          static lg_t stats[96];
-          static int nstats;
-          static int g_pw = -1;
-          static int g_evm;
-          static int evlog = 24;
-          static int g_vb;
-          static int vbud = 800;
-          static int g_dummy;
-
-          static long ms_now(void);
-          static int dg_bytes;
-
-          static void L(int prio, const char *fmt, ...)
-          {
+          static void logi(const char *fmt, ...) {
               va_list ap;
-              char b[240], c[280];
-              int fd, n;
-              va_start(ap, fmt);
-              vsnprintf(b, sizeof(b), fmt, ap);
-              va_end(ap);
-              __android_log_print(prio, "dpf-bridge", "%s", b);
-              if (dg_bytes > 90000)
-                  return;
-              fd = open("/data/local/tmp/dpf-diag.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-              if (fd < 0)
-                  return;
-              n = snprintf(c, sizeof(c), "[%ld] %s\n", ms_now(), b);
-              if (n > 0) {
-                  dg_bytes += n;
-                  if (write(fd, c, (size_t)n) < 0)
-                      dg_bytes = 90001;
-              }
-              close(fd);
-          }
-
-          static long ms_now(void)
-          {
-              struct timespec ts;
-              clock_gettime(CLOCK_MONOTONIC, &ts);
-              return (long)((ts.tv_sec * 1000L + ts.tv_nsec / 1000000L) % 100000000L);
-          }
-
-          static void V(const char *fmt, ...)
-          {
-              va_list ap;
-              if (!g_vb || vbud <= 0)
-                  return;
-              vbud--;
               va_start(ap, fmt);
               __android_log_vprint(ANDROID_LOG_INFO, "dpf-bridge", fmt, ap);
               va_end(ap);
           }
 
-          static int rd_int_file(const char *p)
-          {
-              char b[32];
-              int fd, r, i;
-              fd = open(p, O_RDONLY | O_CLOEXEC);
-              if (fd < 0)
-                  return -1;
-              r = (int)read(fd, b, sizeof(b) - 1);
+          static int rd(const char *path, char *buf, int size) {
+              int fd = open(path, O_RDONLY | O_CLOEXEC);
+              if (fd < 0) return -1;
+              int n = (int) read(fd, buf, (size_t) size - 1);
               close(fd);
-              if (r <= 0)
-                  return -1;
-              b[r] = 0;
-              for (i = 0; i < r; i++)
-                  if (b[i] >= '0' && b[i] <= '9')
-                      return atoi(b + i);
+              if (n <= 0) return -1;
+              while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) n--;
+              buf[n] = 0;
+              return n;
+          }
+
+          static int rdint(const char *path) {
+              char b[32];
+              if (rd(path, b, sizeof(b)) <= 0 || b[0] < '0' || b[0] > '9') return -1;
+              return atoi(b);
+          }
+
+          static int wr(const char *path, const char *s) {
+              int fd = open(path, O_WRONLY | O_CLOEXEC);
+              if (fd < 0) return -1;
+              int len = (int) strlen(s);
+              int n = (int) write(fd, s, (size_t) len);
+              close(fd);
+              return n == len ? 0 : -1;
+          }
+
+          static int prop_int(const char *name, int def) {
+              char v[PROP_VALUE_MAX] = {0};
+              return __system_property_get(name, v) > 0 ? atoi(v) : def;
+          }
+
+          static int screen_on(void) {
+              char b[16];
+              int s = prop_int(kState, -1);
+              if (s > 0) return s == 2;
+              return rd(kDpms, b, sizeof(b)) > 0 && strcmp(b, "On") == 0;
+          }
+
+          static int to_param(int id) {
+              switch (id) {
+                  case F_HBM: return P_HBM;
+                  case F_SEED: return P_FLAT;
+                  case F_DC: return P_DC;
+                  case F_SPR: return P_SPR;
+                  case F_CORNER: case F_CORNER_EXT: return P_CORNER;
+                  default: return -1;
+              }
+          }
+
+          static int param_get(int p) {
+              char b[4096], key[8];
+              if (rd(kParam, b, sizeof(b)) <= 0) return -1;
+              snprintf(key, sizeof(key), "[%02d]:", p);
+              char *s = strstr(b, key);
+              return s ? atoi(s + strlen(key)) : -1;
+          }
+
+          static void param_write(int p, int v) {
+              char s[16];
+              snprintf(s, sizeof(s), "%d %d", p, v);
+              logi("disp_param %s %s", s, wr(kParam, s) == 0 ? "ok" : "failed");
+          }
+
+          static void param_set(int p, int v) {
+              pthread_mutex_lock(&lock);
+              int on = screen_on();
+              if (p == P_HBM && !on) v = 0;
+              if (want[p] != v) {
+                  want[p] = v;
+                  if (on) param_write(p, v);
+              }
+              pthread_mutex_unlock(&lock);
+          }
+
+          static void params_restore(void) {
+              pthread_mutex_lock(&lock);
+              for (int p = 0; p < NPARAM; p++)
+                  if (want[p] > 0) param_write(p, want[p]);
+              pthread_mutex_unlock(&lock);
+          }
+
+          static void hbm_off(void) {
+              pthread_mutex_lock(&lock);
+              if (want[P_HBM] > 0) {
+                  param_write(P_HBM, 0);
+                  want[P_HBM] = 0;
+              }
+              pthread_mutex_unlock(&lock);
+          }
+
+          static void doze_write(int level) {
+              char s[8];
+              snprintf(s, sizeof(s), "%d", level);
+              if (wr(kDoze, s) != 0) logi("doze write %d failed", level);
+          }
+
+          static int pick_level(int last) {
+              int max = rdint(kMax);
+              int cur = rdint(kBright);
+              if (cur <= 0) return last;
+              return cur < prop_int("persist.vendor.dpf.lbm", max > 0 ? max / 10 : 0) ? 2 : 1;
+          }
+
+          static void *doze_loop(void *arg) {
+              static const int waits[] = {100, 150, 250, 500, 1000, 2000};
+              const int steps = (int) (sizeof(waits) / sizeof(waits[0]));
+              const prop_info *pi;
+              uint32_t serial = 0;
+              int prev = -1, level = 1, step = 6, restore = 0;
+              while (!(pi = __system_property_find(kState))) sleep(1);
+              for (;;) {
+                  int s = prop_int(kState, -1);
+                  int doze = s == 3 || s == 4;
+                  if (s != prev) {
+                      if (s != 2) hbm_off();
+                      restore = s == 2;
+                      if (doze && prev != 3 && prev != 4) {
+                          level = pick_level(level);
+                          doze_write(0);
+                          step = 0;
+                          logi("aod enter level=%d", level);
+                      } else if (s == 2) {
+                          doze_write(0);
+                          params_restore();
+                      } else if (doze && step >= steps && rdint(kDoze) != level) {
+                          doze_write(level);
+                      }
+                      prev = s;
+                  }
+                  if (doze && step < steps) {
+                      struct timespec ts = {waits[step] / 1000, (waits[step] % 1000) * 1000000L};
+                      if (!__system_property_wait(pi, serial, &serial, &ts)) {
+                          if (rdint(kDoze) != level) doze_write(level);
+                          step++;
+                      }
+                  } else if (restore) {
+                      struct timespec ts = {0, 500000000L};
+                      if (!__system_property_wait(pi, serial, &serial, &ts)) {
+                          params_restore();
+                          restore = 0;
+                      }
+                  } else {
+                      __system_property_wait(pi, serial, &serial, NULL);
+                  }
+              }
+              return arg;
+          }
+
+          static int get_values(int id, int32_t *v) {
+              int x, n;
+              switch (id) {
+                  case F_MAX: case F_MAX_ALT: case F_MAX_LCD: case F_MAX_NORMAL: x = rdint(kMax); break;
+                  case F_BRIGHT: x = rdint(kBright); break;
+                  case F_POWER: x = screen_on() ? 2 : 0; break;
+                  case F_BLANK: x = screen_on() ? 0 : 1; break;
+                  case F_PANEL_TYPE: x = 1; break;
+                  case F_AOD_CAPS: x = prop_int("persist.vendor.dpf.aodcaps", 15); break;
+                  case F_FPS: x = rdint(kFps); break;
+                  case F_HBM: case F_DC: case F_SPR: case F_CORNER: case F_CORNER_EXT: x = param_get(to_param(id)); break;
+                  case F_VIDEO_MODE: {
+                      char m[256];
+                      x = rd(kModes, m, sizeof(m)) > 0 ? strstr(m, "vid") != NULL : -1;
+                      break;
+                  }
+                  default:
+                      pthread_mutex_lock(&lock);
+                      n = cache_n[id];
+                      if (n > 0) {
+                          memcpy(v, cache[id], (size_t) n * sizeof(int32_t));
+                      } else if (id == F_SEED || id == F_AOD || id == F_SAU) {
+                          v[0] = 0;
+                          n = 1;
+                      }
+                      pthread_mutex_unlock(&lock);
+                      return n > 0 ? n : -1;
+              }
+              if (x < 0) return -1;
+              v[0] = x;
+              return 1;
+          }
+
+          static void set_values(int id, const struct vec *in) {
+              int n = in->len > NVAL ? NVAL : in->len;
+              if (n <= 0) return;
+              pthread_mutex_lock(&lock);
+              memcpy(cache[id], in->d, (size_t) n * sizeof(int32_t));
+              cache_n[id] = n;
+              pthread_mutex_unlock(&lock);
+              int p = to_param(id);
+              if (p < 0) return;
+              int v = in->d[0] > 0;
+              if (id == F_SEED) {
+                  if (!prop_int("persist.vendor.dpf.flat", 1)) return;
+                  int m = in->d[0] >= 100 ? in->d[0] % 10 : in->d[0];
+                  v = m == 1 || m == 2;
+              }
+              param_set(p, v);
+          }
+
+          static int get_info(int id, char *out, int size) {
+              if (id == F_PANEL_INFO || id == F_PANEL_NAME) {
+                  if (rd(kPanelInfo, out, size) <= 0) return -1;
+                  char *eq = strchr(out, '=');
+                  if (eq) memmove(out, eq + 1, strlen(eq + 1) + 1);
+                  return 0;
+              }
+              if (id == F_SERIAL || id == F_BTBSN) return rd(kCellId, out, size) > 0 ? 0 : -1;
               return -1;
           }
 
-          static int doze_read(void)
-          {
-              return rd_int_file(doze_path);
+          static bool alloc_vec(void *data, int32_t len, int32_t **out) {
+              struct vec *v = data;
+              if (len > NREQ) return false;
+              v->len = len;
+              *out = len < 0 ? NULL : v->d;
+              return true;
           }
 
-          static int doze_write(int t)
-          {
-              static int warned;
-              char b[8];
-              int fd, n, e;
-              ssize_t w;
-              struct timespec t1, t2;
-              long a = ms_now();
-              fd = open(doze_path, O_WRONLY | O_CLOEXEC);
-              if (fd < 0) {
-                  e = errno;
-                  if (!warned) {
-                      warned = 1;
-                      L(ANDROID_LOG_ERROR, "open %s failed: %d", doze_path, e);
-                  }
-                  return -e;
-              }
-              n = snprintf(b, sizeof(b), "%d\n", t);
-              clock_gettime(CLOCK_MONOTONIC, &t1);
-              w = write(fd, b, (size_t)n);
-              e = errno;
-              clock_gettime(CLOCK_MONOTONIC, &t2);
-              g_wus = (long)(t2.tv_sec - t1.tv_sec) * 1000000L + (t2.tv_nsec - t1.tv_nsec) / 1000L;
-              close(fd);
-              if (dw_log < 30) {
-                  dw_log++;
-                  L(ANDROID_LOG_INFO, "t=%ld doze<-%d us=%ld rb=%d", a, t, g_wus, rd_int_file(doze_path));
-              }
-              if (w != n) {
-                  if (!warned) {
-                      warned = 1;
-                      L(ANDROID_LOG_ERROR, "write %s failed: %d", doze_path, e);
-                  }
-                  return -e;
-              }
-              return 0;
+          static void ok_header(AParcel *out) {
+              AStatus *st = AStatus_newOk();
+              AParcel_writeStatusHeader(out, st);
+              AStatus_delete(st);
           }
 
-          static int maxbl_read(void)
-          {
-              char p[300];
-              DIR *d;
-              struct dirent *e;
-              int m;
-              snprintf(p, sizeof(p), "%s/panel0-backlight/max_brightness", bl_dir);
-              m = rd_int_file(p);
-              if (m > 0)
-                  return m;
-              d = opendir(bl_dir);
-              if (!d)
-                  return -1;
-              while ((e = readdir(d)) != NULL) {
-                  if (e->d_name[0] == '.')
-                      continue;
-                  snprintf(p, sizeof(p), "%s/%s/max_brightness", bl_dir, e->d_name);
-                  m = rd_int_file(p);
-                  if (m > 0)
-                      break;
+          static binder_status_t on_transact(AIBinder *binder, transaction_code_t code, const AParcel *in, AParcel *out) {
+              (void) binder;
+              if (code == 0x00ffffff) {
+                  ok_header(out);
+                  return AParcel_writeInt32(out, 1);
               }
-              closedir(d);
-              return m;
+              if (code == 0x00fffffe) {
+                  ok_header(out);
+                  return AParcel_writeString(out, kHash, (int32_t) strlen(kHash));
+              }
+              if (code < 1 || code > 3) return STATUS_UNKNOWN_TRANSACTION;
+
+              int32_t raw = 0;
+              if (AParcel_readInt32(in, &raw) != STATUS_OK) return STATUS_BAD_VALUE;
+              int id = raw & 0xfff;
+              if ((raw >> 12) != 0 || id <= 0 || id >= NFEAT) return STATUS_UNKNOWN_TRANSACTION;
+
+              int first = !seen[code - 1][id];
+              seen[code - 1][id] = 1;
+
+              if (code == 1) {
+                  int32_t len = 0, v[NVAL], reply[NREQ];
+                  if (AParcel_readInt32(in, &len) != STATUS_OK || len > NREQ) return STATUS_BAD_VALUE;
+                  int n = get_values(id, v);
+                  if (first) logi("get %d len=%d -> n=%d v0=%d", id, len, n, n > 0 ? v[0] : -1);
+                  if (n < 0) return STATUS_UNKNOWN_TRANSACTION;
+                  for (int i = 0; i < len; i++) reply[i] = i < n ? v[i] : -1;
+                  ok_header(out);
+                  AParcel_writeInt32(out, 0);
+                  return AParcel_writeInt32Array(out, len < 0 ? NULL : reply, len);
+              }
+
+              if (code == 2) {
+                  struct vec v = {0, {0}};
+                  if (AParcel_readInt32Array(in, &v, alloc_vec) != STATUS_OK) return STATUS_BAD_VALUE;
+                  if (first) logi("set %d len=%d v0=%d", id, v.len, v.len > 0 ? v.d[0] : -1);
+                  set_values(id, &v);
+                  ok_header(out);
+                  return AParcel_writeInt32(out, 0);
+              }
+
+              char s[256];
+              int rc = get_info(id, s, sizeof(s));
+              if (first) logi("info %d -> %s", id, rc == 0 ? s : "none");
+              if (rc != 0) return STATUS_UNKNOWN_TRANSACTION;
+              ok_header(out);
+              AParcel_writeInt32(out, 0);
+              AParcel_writeInt32(out, 1);
+              return AParcel_writeString(out, s, (int32_t) strlen(s));
           }
 
-          static slot_t *slot_get(int32_t id, int create)
-          {
-              int i;
-              for (i = 0; i < nslots; i++)
-                  if (slots[i].id == id)
-                      return &slots[i];
-              if (!create || nslots >= 32)
-                  return NULL;
-              memset(&slots[nslots], 0, sizeof(slot_t));
-              slots[nslots].id = id;
-              return &slots[nslots++];
-          }
+          static void *on_create(void *args) { return args; }
+          static void on_destroy(void *data) { (void) data; }
 
-          static void lg(const char *op, int32_t id, int32_t r, const int32_t *v, int32_t n)
-          {
-              char b[64];
-              int i, o = 0, show = 0, key, s = op[0] == 's';
-              unsigned c = 0;
-              key = r * 131 + (n > 0 && v ? v[0] : -1);
-              pthread_mutex_lock(&smu);
-              for (i = 0; i < nstats; i++)
-                  if (stats[i].id == id && stats[i].op == s && stats[i].key == key)
-                      break;
-              if (i == nstats && nstats < 96) {
-                  stats[nstats].id = id;
-                  stats[nstats].op = s;
-                  stats[nstats].key = key;
-                  stats[nstats].n = 0;
-                  nstats++;
+          int main(void) {
+              void *lib = dlopen("libbinder_ndk.so", RTLD_NOW);
+              if (!lib) return 1;
+              int (*add)(AIBinder *, const char *) = (int (*)(AIBinder *, const char *)) dlsym(lib, "AServiceManager_addService");
+              void (*stable)(AIBinder *) = (void (*)(AIBinder *)) dlsym(lib, "AIBinder_markVintfStability");
+              bool (*pool)(uint32_t) = (bool (*)(uint32_t)) dlsym(lib, "ABinderProcess_setThreadPoolMaxThreadCount");
+              void (*start)(void) = (void (*)(void)) dlsym(lib, "ABinderProcess_startThreadPool");
+              void (*join)(void) = (void (*)(void)) dlsym(lib, "ABinderProcess_joinThreadPool");
+              if (!add || !stable || !pool || !start || !join) return 1;
+
+              const char *nodes[] = {kPanelInfo, kCellId, kFps, kDoze, kParam, kBright, kMax, kDpms, kModes};
+              for (int i = 0; i < 9; i++) {
+                  char val[96];
+                  logi("node %s %s", nodes[i], rd(nodes[i], val, sizeof(val)) > 0 ? val : "unreadable");
               }
-              if (i < nstats) {
-                  c = ++stats[i].n;
-                  show = c == 1 || c == 100 || c == 1000 || c == 10000 || c == 100000;
-              }
-              pthread_mutex_unlock(&smu);
-              if (g_vb)
-                  show = 1;
-              if (!show || (g_vb && vbud-- <= 0))
-                  return;
-              b[0] = 0;
-              for (i = 0; i < n && i < 4 && v && o < 40; i++)
-                  o += snprintf(b + o, sizeof(b) - (size_t)o, "%d ", v[i]);
-              L(ANDROID_LOG_INFO, "t=%ld %s %d ret %d [ %s] x%u", ms_now(), op, id, r, b, c);
-          }
 
-          static int bl_read(void)
-          {
-              char p[300];
-              snprintf(p, sizeof(p), "%s/panel0-backlight/brightness", bl_dir);
-              return rd_int_file(p);
-          }
-
-          static int pref_pick(void)
-          {
-              int b = bl_read(), m = maxbl_read(), p;
-              pthread_mutex_lock(&mu);
-              if (b > 0)
-                  g_lastbl = b;
-              b = g_lastbl;
-              if (!g_pset && b > 0 && m > 0)
-                  g_pref = b * 100 < m * 10 ? 2 : 1;
-              p = g_pref;
-              pthread_mutex_unlock(&mu);
-              if (g_pick++ < 12)
-                  L(ANDROID_LOG_INFO, "t=%ld pref=%d bl=%d/%d set=%d", ms_now(), p, b, m, g_pset);
-              return p;
-          }
-
-          static int pref_get(void)
-          {
-              int p;
-              pthread_mutex_lock(&mu);
-              p = g_pref;
-              pthread_mutex_unlock(&mu);
-              return p;
-          }
-
-          static void *tl_thread(void *arg)
-          {
-              static const int at[13] = {0, 50, 100, 150, 200, 300, 400, 600, 800, 1000, 1500, 2000, 3000};
-              char b[200];
-              int i, o = 0, d, v, on = (int)(intptr_t)arg;
-              long t0 = ms_now(), t;
-              b[0] = 0;
-              for (i = 0; i < 13; i++) {
-                  t = at[i] - (ms_now() - t0);
-                  if (t > 0)
-                      usleep((useconds_t)t * 1000);
-                  d = doze_read();
-                  v = bl_read();
-                  o += snprintf(b + o, sizeof(b) - (size_t)o, "%d/%d ", d, v);
-              }
-              L(ANDROID_LOG_INFO, "tl scr=%d t0=%ld doze/bl: %s", on, t0, b);
-              return NULL;
-          }
-
-          static void screen_event(int on)
-          {
-              uint64_t one = 1;
-              pthread_t th;
-              int chg;
-              pthread_mutex_lock(&mu);
-              chg = !g_scn || g_screen != on;
-              g_scn = 1;
-              g_screen = on;
-              if (chg && !g_evm) {
-                  g_gen++;
-                  pthread_cond_signal(&cv);
-              }
-              pthread_mutex_unlock(&mu);
-              if (chg && g_kfd >= 0 && write(g_kfd, &one, sizeof(one)) < 0)
-                  V("t=%ld kfd write failed", ms_now());
-              if (chg && tlcnt++ < 10 && pthread_create(&th, NULL, tl_thread, (void *)(intptr_t)on) == 0)
-                  pthread_detach(th);
-              V("t=%ld screen %d evm=%d chg=%d", ms_now(), on, g_evm, chg);
-          }
-
-          static int wait_ms(int ms, unsigned seen)
-          {
-              struct timespec ts;
-              int changed;
-              clock_gettime(CLOCK_MONOTONIC, &ts);
-              ts.tv_nsec += (long)ms * 1000000L;
-              while (ts.tv_nsec >= 1000000000L) {
-                  ts.tv_sec++;
-                  ts.tv_nsec -= 1000000000L;
-              }
-              pthread_mutex_lock(&mu);
-              while (g_gen == seen) {
-                  if (pthread_cond_timedwait(&cv, &mu, &ts) == ETIMEDOUT)
-                      break;
-              }
-              changed = (g_gen != seen);
-              pthread_mutex_unlock(&mu);
-              return changed;
-          }
-
-          static void doze_sync(int t)
-          {
-              if (doze_read() != t)
-                  doze_write(t);
-          }
-
-          static void ev_apply(int pw, int plp, unsigned seen)
-          {
-              int p;
-              if (pw != 1 && pw != 2) {
-                  doze_sync(0);
-                  return;
-              }
-              p = pref_pick();
-              if (g_vb)
-                  V("t=%ld apply pw=%d plp=%d rb=%d pref=%d", ms_now(), pw, plp, doze_read(), p);
-              if (!plp) {
-                  if (wait_ms(120, seen))
-                      return;
-                  if (doze_read() == p)
-                      doze_write(0);
-                  doze_write(p);
-              } else {
-                  doze_sync(p);
-              }
-              if (!wait_ms(500, seen))
-                  doze_sync(pref_get());
-          }
-
-
-          static void *worker(void *unused)
-          {
-              unsigned seen = 0;
-              int on, evm, pw, prev = -1, plp, pf;
-              (void)unused;
-              for (;;) {
-                  pthread_mutex_lock(&mu);
-                  while (g_gen == seen)
-                      pthread_cond_wait(&cv, &mu);
-                  seen = g_gen;
-                  on = g_screen;
-                  evm = g_evm;
-                  pw = g_pw;
-                  pthread_mutex_unlock(&mu);
-                  if (evm) {
-                      plp = prev == 1 || prev == 2;
-                      prev = pw;
-                      ev_apply(pw, plp, seen);
-                      continue;
-                  }
-                  prev = -1;
-                  if (on) {
-                      if (wait_ms(350, seen))
-                          continue;
-                      doze_write(0);
-                      pref_pick();
-                      continue;
-                  }
-                  pf = pref_pick();
-                  if (wait_ms(300, seen))
-                      continue;
-                  if (doze_read() != 0)
-                      doze_write(0);
-                  doze_write(pf);
-                  if (g_wus >= 1500)
-                      continue;
-                  if (wait_ms(700, seen))
-                      continue;
-                  if (doze_read() != 0)
-                      doze_write(0);
-                  doze_write(pf);
-              }
-              return NULL;
-          }
-
-
-          static void power_event(int v)
-          {
-              int lp = v == 1 || v == 2;
-              pthread_mutex_lock(&mu);
-              g_pw = v;
-              if (lp)
-                  g_evm = 1;
-              if (g_evm) {
-                  g_gen++;
-                  pthread_cond_signal(&cv);
-              }
-              pthread_mutex_unlock(&mu);
-              if (g_vb ? vbud-- > 0 : evlog-- > 0)
-                  L(ANDROID_LOG_INFO, "t=%ld power %d evm=%d", ms_now(), v, g_evm);
-          }
-
-          static void ev_parse(const unsigned char *b, int n)
-          {
-              uint32_t type, len, bv;
-              int pos = 0;
-              while (pos + 13 <= n) {
-                  memcpy(&type, b + pos + 4, 4);
-                  memcpy(&len, b + pos + 8, 4);
-                  if (type == 0)
-                      power_event(b[pos + 12]);
-                  if (type == 5 && len >= 16 && pos + 16 <= n) {
-                      memcpy(&bv, b + pos + 12, 4);
-                      V("t=%ld bl %u", ms_now(), bv);
-                  }
-                  if (len < 13 || len > (uint32_t)(n - pos))
-                      break;
-                  pos += (int)len;
-              }
-          }
-
-          static int ev_try(const char *path, int quiet)
-          {
-              struct disp_event_req rq;
-              int fd = open(path, O_RDWR | O_CLOEXEC);
-              int e;
-              if (fd < 0)
-                  return -errno;
-              memset(&rq, 0, sizeof(rq));
-              if (ioctl(fd, REG_EV, &rq) < 0) {
-                  e = errno;
-                  close(fd);
-                  if (!quiet)
-                      L(ANDROID_LOG_ERROR, "register event on %s failed: %d", path, e);
-                  return -e;
-              }
-              L(ANDROID_LOG_INFO, "power node %s", path);
-              return fd;
-          }
-
-          static void *ev_thread(void *unused)
-          {
-              struct disp_event_req rq;
-              struct pollfd p;
-              unsigned char b[1024];
-              const char *cand[4];
-              int fd = -1, i, k;
-              ssize_t n;
-              (void)unused;
-              cand[0] = disp_path;
-              cand[1] = "/dev/disp_feature";
-              cand[2] = "/dev/mi_display/disp-DSI-0";
-              cand[3] = "/dev/disp-DSI-0";
-              for (i = 0; i < 20 && fd < 0; i++) {
-                  for (k = 0; k < 4 && fd < 0; k++)
-                      fd = ev_try(cand[k], i != 0);
-                  if (fd < 0)
-                      sleep(3);
-              }
-              if (fd < 0) {
-                  L(ANDROID_LOG_ERROR, "no power event node: last err %d", -fd);
-                  return NULL;
-              }
-              memset(&rq, 0, sizeof(rq));
-              L(ANDROID_LOG_INFO, "power events on");
-              if (g_vb) {
-                  rq.type = 5;
-                  ioctl(fd, REG_EV, &rq);
-              }
-              p.fd = fd;
-              p.events = POLLIN;
-              for (;;) {
-                  p.revents = 0;
-                  if (poll(&p, 1, -1) < 0) {
-                      if (errno == EINTR)
-                          continue;
-                      break;
-                  }
-                  if (p.revents & (POLLERR | POLLHUP | POLLNVAL))
-                      break;
-                  memset(b, 0, sizeof(b));
-                  n = read(fd, b, sizeof(b));
-                  if (n < 0 && (errno == EINTR || errno == EAGAIN))
-                      continue;
-                  if (n <= 0)
-                      break;
-                  ev_parse(b, (int)n);
-              }
-              close(fd);
-              pthread_mutex_lock(&mu);
-              g_evm = 0;
-              g_gen++;
-              pthread_cond_signal(&cv);
-              pthread_mutex_unlock(&mu);
-              L(ANDROID_LOG_ERROR, "power events stopped");
-              return NULL;
-          }
-
-          static int32_t feat_get(int32_t id, int32_t *v, int32_t len)
-          {
-              int32_t d, m, i;
-              slot_t *s;
-              if (id == 217) {
-                  if (len < 1 || !v)
-                      return -EINVAL;
-                  v[0] = 15;
-                  return 0;
-              }
-              if (id == 7) {
-                  if (len < 1 || !v)
-                      return -EINVAL;
-                  d = doze_read();
-                  if (d != 1 && d != 2)
-                      return -ENODATA;
-                  v[0] = d == 2;
-                  return 0;
-              }
-              if (id == 8) {
-                  if (len < 1 || !v)
-                      return -EINVAL;
-                  m = maxbl_read();
-                  if (m <= 0)
-                      return -EOPNOTSUPP;
-                  v[0] = m;
-                  return 0;
-              }
-              pthread_mutex_lock(&smu);
-              s = slot_get(id, 0);
-              if (s && v)
-                  for (i = 0; i < len && i < s->n && i < 8; i++)
-                      v[i] = s->v[i];
-              pthread_mutex_unlock(&smu);
-              return 0;
-          }
-
-          static int32_t feat_set(int32_t id, const int32_t *v, int32_t n)
-          {
-              int32_t i, t;
-              slot_t *s;
-              lg("set", id, 0, v, n);
-              if (id == 217)
-                  return 0;
-              pthread_mutex_lock(&smu);
-              s = slot_get(id, 1);
-              if (s) {
-                  s->n = n;
-                  for (i = 0; i < n && i < 8; i++)
-                      s->v[i] = v[i];
-              }
-              pthread_mutex_unlock(&smu);
-              if (id == 81 && n >= 1) {
-                  if (v[0] == 1)
-                      screen_event(1);
-                  else if (v[0] == 0)
-                      screen_event(0);
-              }
-              if (id == 7) {
-                  if (n < 1)
-                      return -EINVAL;
-                  if (v[0] == 0)
-                      t = 1;
-                  else if (v[0] == 1)
-                      t = 2;
-                  else
-                      return -EINVAL;
-                  pthread_mutex_lock(&mu);
-                  g_pref = t;
-                  g_pset = 1;
-                  g_gen++;
-                  pthread_cond_signal(&cv);
-                  pthread_mutex_unlock(&mu);
-              }
-              return 0;
-          }
-
-          static int32_t on_tx(AIBinder *b, uint32_t code, const AParcel *in, AParcel *out)
-          {
-              int32_t id = 0, len = 0, tmp = 0, r, i;
-              int32_t keep[8];
-              int32_t *v;
-              (void)b;
-              switch (code) {
-              case 1:
-                  if (f_rd(in, &id) || f_rd(in, &len) || len > 4096)
-                      return -EINVAL;
-                  v = NULL;
-                  if (len >= 0) {
-                      v = calloc((size_t)len + 1, sizeof(int32_t));
-                      if (!v)
-                          return -ENOMEM;
-                  }
-                  r = feat_get(id, v, len);
-                  lg("get", id, r, v, len);
-                  f_wr(out, 0);
-                  f_wr(out, r);
-                  if (len < 0) {
-                      f_wr(out, -1);
-                  } else {
-                      f_wr(out, len);
-                      for (i = 0; i < len; i++)
-                          f_wr(out, v[i]);
-                  }
-                  free(v);
-                  return 0;
-              case 2:
-                  if (f_rd(in, &id) || f_rd(in, &len) || len > 4096)
-                      return -EINVAL;
-                  memset(keep, 0, sizeof(keep));
-                  for (i = 0; i < len; i++) {
-                      if (f_rd(in, &tmp))
-                          return -EINVAL;
-                      if (i < 8)
-                          keep[i] = tmp;
-                  }
-                  r = feat_set(id, keep, len < 0 ? 0 : (len > 8 ? 8 : len));
-                  f_wr(out, 0);
-                  f_wr(out, r);
-                  return 0;
-              case 3:
-                  if (f_rd(in, &id))
-                      return -EINVAL;
-                  f_wr(out, 0);
-                  f_wr(out, -EOPNOTSUPP);
-                  f_wr(out, 0);
-                  return 0;
-              case 0xffffff:
-                  f_wr(out, 0);
-                  f_wr(out, 1);
-                  return 0;
-              case 0xfffffe:
-                  f_wr(out, 0);
-                  f_wrstr(out, HASH, (int32_t)strlen(HASH));
-                  return 0;
-              }
-              return -EBADMSG;
-          }
-
-          typedef struct {
-              char *p;
-          } sbuf_t;
-
-          static pthread_mutex_t tmu = PTHREAD_MUTEX_INITIALIZER;
-          static int t_n1;
-          static int t_n21;
-          static int t_on = -1;
-          static int t_err;
-          static int t_lay = -1;
-          static int t_cnt;
-
-          static bool str_alloc(void *d, int32_t length, char **buffer)
-          {
-              sbuf_t *sb = d;
-              if (length < 1) {
-                  sb->p = NULL;
-                  *buffer = NULL;
-                  return true;
-              }
-              sb->p = malloc((size_t)length + 1);
-              *buffer = sb->p;
-              return sb->p != NULL;
-          }
-
-          static int tm_io(unsigned long cmd, int lay, int mode, int val, int *out)
-          {
-              int buf[256];
-              int fd, r;
-              fd = open(touch_path, O_RDWR | O_CLOEXEC);
-              if (fd < 0)
-                  return -errno;
-              memset(buf, 0, sizeof(buf));
-              if (lay == 0) {
-                  buf[1] = mode;
-                  buf[2] = val;
-              } else {
-                  buf[0] = mode;
-                  buf[1] = val;
-              }
-              r = ioctl(fd, cmd, buf);
-              if (r < 0)
-                  r = -errno;
-              else if (out)
-                  *out = buf[0];
-              close(fd);
-              return r;
-          }
-
-          static int tm_dt2w(int want)
-          {
-              int lay, g1, g0, s1, acc = 0;
-              if (t_lay >= 0)
-                  return tm_io(0x5400, t_lay, 14, want, NULL);
-              if (!want)
-                  return 0;
-              for (lay = 0; lay < 2; lay++) {
-                  g1 = -99;
-                  g0 = -99;
-                  s1 = tm_io(0x5400, lay, 14, 1, NULL);
-                  if (s1 == 0) {
-                      acc = 1;
-                      tm_io(0x5401, lay, 14, 0, &g1);
-                      if (tm_io(0x5400, lay, 14, 0, NULL) == 0)
-                          tm_io(0x5401, lay, 14, 0, &g0);
-                  }
-                  L(ANDROID_LOG_INFO, "touch dt2w probe lay=%d set=%d get1=%d get0=%d", lay, s1, g1, g0);
-                  if (g1 == 1 && g0 == 0) {
-                      t_lay = lay;
-                      return tm_io(0x5400, lay, 14, 1, NULL);
-                  }
-                  if (lay == 0) {
-                      tm_io(0x5400, 0, 0, 0, NULL);
-                      if (s1 == 0 && !(g1 == g0 && g1 > 0))
-                          break;
-                  }
-              }
-              if (!acc)
-                  return -ENODEV;
-              t_lay = 0;
-              L(ANDROID_LOG_ERROR, "touch dt2w unverified, using lay=0");
-              return tm_io(0x5400, 0, 14, 1, NULL);
-          }
-
-          static int disp_dark(void)
-          {
-              int r;
-              pthread_mutex_lock(&mu);
-              r = g_evm ? g_pw > 0 : !g_screen;
-              pthread_mutex_unlock(&mu);
-              return r;
-          }
-
-          static void touch_apply(void)
-          {
-              int want = t_n1 != 0 || (t_n21 & 0x10002) != 0;
-              int r, g = -99;
-              if (!want && !disp_dark())
-                  return;
-              if (want == t_on)
-                  return;
-              r = tm_dt2w(want);
-              if (r == 0) {
-                  t_on = want;
-                  if (t_cnt++ < 8) {
-                      if (t_lay >= 0)
-                          tm_io(0x5401, t_lay, 14, 0, &g);
-                      L(ANDROID_LOG_INFO, "touch dt2w=%d lay=%d get=%d", want, t_lay, g);
-                  }
-              } else if (t_err++ < 8) {
-                  L(ANDROID_LOG_ERROR, "touch dt2w=%d failed: %d", want, r);
-              }
-          }
-
-          static void tlog(const char *op, int32_t a0, int32_t a1, const char *str, int32_t r)
-          {
-              static unsigned long seen[48];
-              static int ns;
-              unsigned long k = 5381;
-              const char *q;
-              int i, hit = 0;
-              if (g_vb) {
-                  V("t=%ld touch %s %d %d '%s' -> %d", ms_now(), op, a0, a1, str ? str : "", r);
-                  return;
-              }
-              k = k * 33 + (unsigned char)op[0];
-              k = k * 33 + (unsigned char)op[1];
-              k = k * 33 + (unsigned)a0;
-              k = k * 33 + (unsigned)a1;
-              for (q = str; q && *q; q++)
-                  k = k * 33 + (unsigned char)*q;
-              pthread_mutex_lock(&smu);
-              for (i = 0; i < ns; i++)
-                  if (seen[i] == k)
-                      hit = 1;
-              if (!hit && ns < 48)
-                  seen[ns++] = k;
-              else
-                  hit = 1;
-              pthread_mutex_unlock(&smu);
-              if (!hit)
-                  L(ANDROID_LOG_INFO, "touch %s %d %d '%s' -> %d", op, a0, a1, str ? str : "", r);
-          }
-
-          static void twrite(int node, const char *str)
-          {
-              long v = 0;
-              if (str)
-                  v = strtol(str, NULL, (str[0] == '0' && (str[1] == 'x' || str[1] == 'X')) ? 16 : 10);
-              pthread_mutex_lock(&tmu);
-              if (node == 1) {
-                  t_n1 = v != 0;
-                  touch_apply();
-              } else if (node == 21) {
-                  t_n21 = (int)v;
-                  touch_apply();
-              }
-              pthread_mutex_unlock(&tmu);
-          }
-
-          static void tread(int node, char *buf, size_t n)
-          {
-              pthread_mutex_lock(&tmu);
-              if (node == 1)
-                  snprintf(buf, n, "%d", t_n1);
-              else if (node == 2)
-                  snprintf(buf, n, "1,540:1200,540:1200,540:1200,540:1200,540:1200,540:1200,0");
-              else if (node == 21)
-                  snprintf(buf, n, "%x", t_n21);
-              else
-                  snprintf(buf, n, "0");
-              pthread_mutex_unlock(&tmu);
-          }
-
-          static int32_t on_tx_touch(AIBinder *b, uint32_t code, const AParcel *in, AParcel *out)
-          {
-              int32_t a0 = 0, a1 = 0, r = 0;
-              int node;
-              char buf[96];
-              sbuf_t sb;
-              (void)b;
-              sb.p = NULL;
-              switch (code) {
-              case 1:
-              case 7:
-              case 8:
-              case 9:
-                  tlog(code == 1 ? "init" : (code == 7 ? "notify" : (code == 8 ? "regcb" : "unregcb")), 0, 0, NULL, 0);
-                  f_wr(out, 0);
-                  f_wr(out, 0);
-                  return 0;
-              case 2:
-                  if (f_rd(in, &a0) || f_rd(in, &a1))
-                      return -EINVAL;
-                  node = a1 ? a1 : a0;
-                  r = node == 1 || node == 2 || node == 21;
-                  tlog("support", a0, a1, NULL, r);
-                  f_wr(out, 0);
-                  f_wr(out, r);
-                  return 0;
-              case 3:
-                  if (f_rd(in, &a0) || f_rd(in, &a1))
-                      return -EINVAL;
-                  node = a1 ? a1 : a0;
-                  tread(node, buf, sizeof(buf));
-                  tlog("read", a0, a1, buf, 0);
-                  f_wr(out, 0);
-                  f_wrstr(out, buf, (int32_t)strlen(buf));
-                  return 0;
-              case 4:
-              case 5:
-              case 6:
-                  if (f_rd(in, &a0) || f_rd(in, &a1) || f_rdstr(in, &sb, str_alloc)) {
-                      free(sb.p);
-                      return -EINVAL;
-                  }
-                  node = a1 ? a1 : a0;
-                  if (code != 5)
-                      twrite(node, sb.p);
-                  r = sb.p ? (int32_t)strlen(sb.p) : 0;
-                  tlog(code == 4 ? "write" : (code == 5 ? "btinfo" : "write1"), a0, a1, sb.p, r);
-                  free(sb.p);
-                  if (code == 6)
-                      return 0;
-                  f_wr(out, 0);
-                  f_wr(out, code == 5 ? 0 : r);
-                  return 0;
-              case 0xffffff:
-                  f_wr(out, 0);
-                  f_wr(out, 2);
-                  return 0;
-              case 0xfffffe:
-                  f_wr(out, 0);
-                  f_wrstr(out, HASH_T, (int32_t)strlen(HASH_T));
-                  return 0;
-              }
-              return -EBADMSG;
-          }
-
-          static void *on_create(void *args)
-          {
-              (void)args;
-              return &g_dummy;
-          }
-
-          static void on_destroy(void *data)
-          {
-              (void)data;
-          }
-
-          struct tp_st {
-              int down, moved, slot, multi, x0, y0, lx, ly;
-              long td, tl;
-          };
-
-          static long k_last = -100000;
-          static int k_tcnt;
-
-          static int dark_now(void)
-          {
-              int r;
-              pthread_mutex_lock(&mu);
-              r = !g_screen;
-              pthread_mutex_unlock(&mu);
-              return r;
-          }
-
-          static void wake_screen(void)
-          {
-              if (system("cmd input keyevent 224 >/dev/null 2>&1 &") < 0)
-                  L(ANDROID_LOG_ERROR, "wake relay failed: %d", errno);
-          }
-
-          static void *wake_fb(void *unused)
-          {
-              (void)unused;
-              usleep(450000);
-              if (dark_now())
-                  wake_screen();
-              return NULL;
-          }
-
-          static void wake_later(void)
-          {
-              pthread_t th;
-              if (pthread_create(&th, NULL, wake_fb, NULL) == 0)
-                  pthread_detach(th);
-          }
-
-          static void inject_wake(int f)
-          {
-              struct input_event e[4];
-              memset(e, 0, sizeof(e));
-              e[0].type = EV_KEY;
-              e[0].code = KEY_WAKEUP;
-              e[0].value = 1;
-              e[1].type = EV_SYN;
-              e[2].type = EV_KEY;
-              e[2].code = KEY_WAKEUP;
-              e[3].type = EV_SYN;
-              if (f >= 0 && write(f, e, sizeof(e)) == (ssize_t)sizeof(e))
-                  L(ANDROID_LOG_INFO, "t=%ld wake injected", ms_now());
-              else
-                  L(ANDROID_LOG_ERROR, "t=%ld wake inject failed: %d", ms_now(), errno);
-              wake_later();
-          }
-
-          static void kmask(int f, int dark)
-          {
-              unsigned char mk[96], ab[8];
-              struct input_mask im;
-              memset(mk, 0xff, sizeof(mk));
-              memset(mk + 32, 0, 12);
-              if (dark)
-                  mk[BTN_TOUCH / 8] |= 1 << (BTN_TOUCH % 8);
-              im.type = EV_KEY;
-              im.codes_size = sizeof(mk);
-              im.codes_ptr = (uintptr_t)mk;
-              ioctl(f, EVIOCSMASK, &im);
-              memset(ab, 0, sizeof(ab));
-              if (dark) {
-                  ab[ABS_MT_SLOT / 8] |= 1 << (ABS_MT_SLOT % 8);
-                  ab[ABS_MT_POSITION_X / 8] |= 1 << (ABS_MT_POSITION_X % 8);
-                  ab[ABS_MT_POSITION_Y / 8] |= 1 << (ABS_MT_POSITION_Y % 8);
-                  ab[ABS_MT_TRACKING_ID / 8] |= 1 << (ABS_MT_TRACKING_ID % 8);
-              }
-              im.type = EV_ABS;
-              im.codes_size = sizeof(ab);
-              im.codes_ptr = (uintptr_t)ab;
-              ioctl(f, EVIOCSMASK, &im);
-          }
-
-          static void tp_down(struct tp_st *s)
-          {
-              if (s->down)
-                  return;
-              s->down = 1;
-              s->moved = 0;
-              s->x0 = -1;
-              s->y0 = -1;
-              s->td = ms_now();
-          }
-
-          static void tp_up(struct tp_st *s, int f)
-          {
-              long now = ms_now();
-              long dur = now - s->td;
-              int ok;
-              if (!s->down)
-                  return;
-              s->down = 0;
-              ok = !s->multi && !s->moved && s->x0 >= 0 && s->y0 >= 0 && dur >= 0 && dur <= 350;
-              s->multi = 0;
-              if (!ok)
-                  return;
-              if (s->tl && now >= s->tl && now - s->tl <= 450 && abs(s->x0 - s->lx) <= 250 && abs(s->y0 - s->ly) <= 250) {
-                  s->tl = 0;
-                  if (k_tcnt < 60) {
-                      k_tcnt++;
-                      L(ANDROID_LOG_INFO, "t=%ld dtap %d,%d", now, s->x0, s->y0);
-                  }
-                  if (now < k_last || now - k_last > 700) {
-                      k_last = now;
-                      inject_wake(f);
-                  }
-                  return;
-              }
-              s->tl = now;
-              s->lx = s->x0;
-              s->ly = s->y0;
-              if (k_tcnt < 60) {
-                  k_tcnt++;
-                  L(ANDROID_LOG_INFO, "t=%ld tap %d,%d dur=%ld", now, s->x0, s->y0, dur);
-              }
-          }
-
-          static void tp_abs(struct tp_st *s, const struct input_event *e, int f)
-          {
-              int v = e->value;
-              if (e->code == ABS_MT_SLOT) {
-                  s->slot = v;
-                  return;
-              }
-              if (e->code == ABS_MT_TRACKING_ID) {
-                  if (s->slot != 0) {
-                      if (v >= 0)
-                          s->multi = 1;
-                      return;
-                  }
-                  if (v >= 0)
-                      tp_down(s);
-                  else
-                      tp_up(s, f);
-                  return;
-              }
-              if (s->slot != 0 || !s->down)
-                  return;
-              if (e->code == ABS_MT_POSITION_X) {
-                  if (s->x0 < 0)
-                      s->x0 = v;
-                  else if (abs(v - s->x0) > 60)
-                      s->moved = 1;
-              } else if (e->code == ABS_MT_POSITION_Y) {
-                  if (s->y0 < 0)
-                      s->y0 = v;
-                  else if (abs(v - s->y0) > 60)
-                      s->moved = 1;
-              }
-          }
-
-          static void *key_thread(void *unused)
-          {
-              struct pollfd p[7];
-              struct tp_st st[6];
-              char nm[6][48];
-              char ks[96], path[32];
-              unsigned char kb[96], ab[8];
-              struct input_event ev[32];
-              uint64_t c64;
-              ssize_t len;
-              long now;
-              int n = 0, i, j, k, f, o, cnt = 0, d;
-              (void)unused;
-              for (k = 0; k < 20 && n == 0; k++) {
-                  for (i = 0; i < 40 && n < 6; i++) {
-                      snprintf(path, sizeof(path), "/dev/input/event%d", i);
-                      f = open(path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
-                      if (f < 0)
-                          f = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-                      if (f < 0)
-                          continue;
-                      memset(ab, 0, sizeof(ab));
-                      ioctl(f, EVIOCGBIT(EV_ABS, sizeof(ab)), ab);
-                      if (!(ab[ABS_MT_POSITION_X / 8] & (1 << (ABS_MT_POSITION_X % 8)))) {
-                          close(f);
-                          continue;
-                      }
-                      memset(kb, 0, sizeof(kb));
-                      memset(nm[n], 0, sizeof(nm[n]));
-                      ioctl(f, EVIOCGBIT(EV_KEY, sizeof(kb)), kb);
-                      ioctl(f, EVIOCGNAME(sizeof(nm[n]) - 1), nm[n]);
-                      o = 0;
-                      ks[0] = 0;
-                      for (j = 0; j < 768 && o < 80; j++)
-                          if (((kb[j / 8] >> (j % 8)) & 1) && (j < 256 || j >= 352))
-                              o += snprintf(ks + o, sizeof(ks) - (size_t)o, "%d ", j);
-                      L(ANDROID_LOG_INFO, "touch ev %s '%s' keys %s", path, nm[n], ks);
-                      kmask(f, dark_now());
-                      memset(&st[n], 0, sizeof(st[n]));
-                      st[n].x0 = -1;
-                      p[n].fd = f;
-                      n++;
-                  }
-                  if (n == 0)
-                      sleep(3);
-              }
-              if (n == 0) {
-                  L(ANDROID_LOG_ERROR, "touch ev none");
-                  return NULL;
-              }
-              for (;;) {
-                  for (i = 0; i < n; i++) {
-                      p[i].events = POLLIN;
-                      p[i].revents = 0;
-                  }
-                  p[n].fd = g_kfd;
-                  p[n].events = POLLIN;
-                  p[n].revents = 0;
-                  if (poll(p, (nfds_t)(n + 1), -1) < 0) {
-                      if (errno == EINTR)
-                          continue;
-                      break;
-                  }
-                  if (g_kfd >= 0 && (p[n].revents & POLLIN)) {
-                      if (read(g_kfd, &c64, sizeof(c64)) < 0)
-                          c64 = 0;
-                      d = dark_now();
-                      for (i = 0; i < n; i++) {
-                          if (p[i].fd >= 0)
-                              kmask(p[i].fd, d);
-                          memset(&st[i], 0, sizeof(st[i]));
-                          st[i].x0 = -1;
-                      }
-                  }
-                  for (i = 0; i < n; i++) {
-                      if (p[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                          close(p[i].fd);
-                          p[i].fd = -1;
-                          continue;
-                      }
-                      if (!(p[i].revents & POLLIN))
-                          continue;
-                      len = read(p[i].fd, ev, sizeof(ev));
-                      if (len <= 0)
-                          continue;
-                      d = dark_now();
-                      for (j = 0; j < (int)(len / (ssize_t)sizeof(ev[0])); j++) {
-                          if (ev[j].type == EV_ABS) {
-                              if (d)
-                                  tp_abs(&st[i], &ev[j], p[i].fd);
-                              continue;
-                          }
-                          if (ev[j].type != EV_KEY)
-                              continue;
-                          if (ev[j].code == BTN_TOUCH) {
-                              if (!d)
-                                  continue;
-                              if (ev[j].value == 1)
-                                  tp_down(&st[i]);
-                              else if (ev[j].value == 0)
-                                  tp_up(&st[i], p[i].fd);
-                              continue;
-                          }
-                          if (ev[j].value != 1)
-                              continue;
-                          if (cnt < 80) {
-                              cnt++;
-                              L(ANDROID_LOG_INFO, "t=%ld key %d %s dark=%d", ms_now(), ev[j].code, nm[i], d);
-                          }
-                          now = ms_now();
-                          if (ev[j].code == KEY_WAKEUP && (now < k_last || now - k_last > 700)) {
-                              k_last = now;
-                              wake_later();
-                          }
-                      }
-                  }
-              }
-              return NULL;
-          }
-
-          static void dump_dir(const char *path)
-          {
-              DIR *d = opendir(path);
-              struct dirent *e;
-              char b[160];
-              int o = 0;
-              if (!d) {
-                  L(ANDROID_LOG_INFO, "dir %s errno %d", path, errno);
-                  return;
-              }
-              b[0] = 0;
-              while ((e = readdir(d)) != NULL) {
-                  if (e->d_name[0] == '.')
-                      continue;
-                  if (o + (int)strlen(e->d_name) + 2 >= (int)sizeof(b)) {
-                      L(ANDROID_LOG_INFO, "dir %s: %s", path, b);
-                      o = 0;
-                      b[0] = 0;
-                  }
-                  o += snprintf(b + o, sizeof(b) - (size_t)o, "%s ", e->d_name);
-              }
-              closedir(d);
-              if (o)
-                  L(ANDROID_LOG_INFO, "dir %s: %s", path, b);
-          }
-
-          static void dump_cmd(const char *tag, const char *cmd, int max)
-          {
-              FILE *f = popen(cmd, "r");
-              char b[200];
-              int n = 0;
-              size_t l;
-              if (!f)
-                  return;
-              while (n < max && fgets(b, sizeof(b), f)) {
-                  l = strlen(b);
-                  while (l && (b[l - 1] == 10 || b[l - 1] == 13))
-                      b[--l] = 0;
-                  L(ANDROID_LOG_INFO, "%s: %s", tag, b);
-                  n++;
-              }
-              pclose(f);
-          }
-
-          static void *diag_thread(void *unused)
-          {
-              (void)unused;
-              sleep(25);
-              dump_dir("/dev/mi_display");
-              dump_dir("/sys/class/mi_display/disp-DSI-0");
-              dump_dir("/sys/class/touch/touch_dev");
-              dump_dir("/sys/class/backlight");
-              dump_cmd("dev", "ls /dev 2>/dev/null | grep -iE 'disp|mi_|xiaomi|touch'", 12);
-              dump_cmd("prop", "getprop 2>/dev/null | grep -iE 'aod|doze'", 14);
-              dump_cmd("proc", "ps -A -o PID,ARGS 2>/dev/null | grep -iE 'aod|doze' | grep -v grep", 6);
-              return NULL;
-          }
-
-          static void *sym(void *h, const char *n)
-          {
-              void *p = dlsym(h, n);
-              if (!p)
-                  L(ANDROID_LOG_ERROR, "missing symbol %s", n);
-              return p;
-          }
-
-          static int reg(AIBinder_Class *c, const char *inst, int tries)
-          {
-              AIBinder *b = f_new(c, NULL);
-              int i, rc = -1;
-              if (!b) {
-                  L(ANDROID_LOG_ERROR, "binder new failed");
-                  return -1;
-              }
-              if (f_vintf)
-                  f_vintf(b);
-              for (i = 0; i < tries; i++) {
-                  rc = f_add(b, inst);
-                  if (rc == 0) {
-                      L(ANDROID_LOG_INFO, "registered %s", inst);
-                      return 0;
-                  }
-                  L(ANDROID_LOG_ERROR, "addService %s failed: %d (needs VINTF declaration)", inst, rc);
-                  sleep(2);
-              }
-              return rc;
-          }
-
-          int main(int argc, char **argv)
-          {
-              void *h;
-              AIBinder_Class *c, *c2;
-              pthread_t th;
-              pthread_condattr_t ca;
-              int ok, fd;
-
-              if (argc > 1)
-                  doze_path = argv[1];
-              if (argc > 2)
-                  bl_dir = argv[2];
-              if (argc > 3)
-                  disp_path = argv[3];
-              if (argc > 4)
-                  g_vb = 1;
-              fd = open("/data/local/tmp/dpf-diag.log", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-              if (fd >= 0)
-                  close(fd);
-              g_kfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-              pthread_condattr_init(&ca);
-              pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
-              pthread_cond_init(&cv, &ca);
-
-              h = dlopen("libbinder_ndk.so", RTLD_NOW);
-              if (!h) {
-                  L(ANDROID_LOG_ERROR, "dlopen libbinder_ndk.so failed");
+              AIBinder_Class *cls = AIBinder_Class_define(kDesc, on_create, on_destroy, on_transact);
+              AIBinder *binder = AIBinder_new(cls, NULL);
+              stable(binder);
+              pool(2);
+              int rc = add(binder, kService);
+              if (rc != 0) {
+                  logi("addService failed %d", rc);
                   return 1;
               }
-              *(void **)&f_define = sym(h, "AIBinder_Class_define");
-              *(void **)&f_new = sym(h, "AIBinder_new");
-              *(void **)&f_add = sym(h, "AServiceManager_addService");
-              *(void **)&f_start = sym(h, "ABinderProcess_startThreadPool");
-              *(void **)&f_join = sym(h, "ABinderProcess_joinThreadPool");
-              *(void **)&f_rd = sym(h, "AParcel_readInt32");
-              *(void **)&f_wr = sym(h, "AParcel_writeInt32");
-              *(void **)&f_wrstr = sym(h, "AParcel_writeString");
-              *(void **)&f_rdstr = sym(h, "AParcel_readString");
-              *(void **)&f_vintf = dlsym(h, "AIBinder_markVintfStability");
-              *(void **)&f_max = dlsym(h, "ABinderProcess_setThreadPoolMaxThreadCount");
-              if (!f_define || !f_new || !f_add || !f_start || !f_join || !f_rd || !f_wr || !f_wrstr || !f_rdstr)
-                  return 1;
-              if (!f_vintf)
-                  L(ANDROID_LOG_ERROR, "AIBinder_markVintfStability not found");
-
-              c = f_define(DESC, on_create, on_destroy, on_tx);
-              c2 = f_define(DESC_T, on_create, on_destroy, on_tx_touch);
-              if (!c || !c2) {
-                  L(ANDROID_LOG_ERROR, "class define failed");
-                  return 1;
-              }
-              ok = reg(c, INST, 10) == 0;
-              pthread_create(&th, NULL, worker, NULL);
-              pthread_create(&th, NULL, ev_thread, NULL);
-              pthread_create(&th, NULL, key_thread, NULL);
-              pthread_create(&th, NULL, diag_thread, NULL);
-              if (f_max)
-                  f_max(2);
-              f_start();
-              ok += reg(c2, INST_T, 5) == 0;
-              if (!ok)
-                  for (;;)
-                      pause();
-              f_join();
+              logi("registered");
+              pthread_t t;
+              pthread_create(&t, NULL, doze_loop, NULL);
+              start();
+              join();
               return 0;
           }
           EOF
-          cat > out/odm/etc/init/$NAME.rc <<'EOF'
+          cat > out/odm/etc/init/vendor.oplus.hardware.displaypanelfeature-bridge.rc <<'EOF'
           service displaypanelfeature_bridge /odm/bin/hw/vendor.oplus.hardware.displaypanelfeature-bridge
               class hal
               user root
               group root system
               seclabel u:r:shell:s0
           EOF
-          cat > out/odm/etc/vintf/manifest/$NAME.xml <<'EOF'
+          cat > out/odm/etc/vintf/manifest/manifest_displaypanelfeature.xml <<'EOF'
           <manifest version="1.0" type="device">
               <hal format="aidl">
                   <name>vendor.oplus.hardware.displaypanelfeature</name>
@@ -1383,50 +378,27 @@ jobs:
               </hal>
           </manifest>
           EOF
-          cat > out/odm/etc/vintf/manifest/$NAME-touch.xml <<'EOF'
-          <manifest version="1.0" type="device">
-              <hal format="aidl">
-                  <name>vendor.oplus.hardware.touch</name>
-                  <version>2</version>
-                  <fqname>IOplusTouch/default</fqname>
-              </hal>
-          </manifest>
-          EOF
-          cat > out/live.sh <<'EOF'
-          D="$(cd "$(dirname "$0")" && pwd)"
-          N=vendor.oplus.hardware.displaypanelfeature-bridge
-          cp "$D/odm/bin/hw/$N" /data/local/tmp/dpf
-          chmod 755 /data/local/tmp/dpf
-          logcat -c
-          stop displaypanelfeature_bridge 2>/dev/null
-          pkill -f /data/local/tmp/dpf 2>/dev/null
-          sleep 1
-          nohup /data/local/tmp/dpf /sys/class/mi_display/disp-DSI-0/doze_brightness /sys/class/backlight /dev/mi_display/disp_feature v >/dev/null 2>&1 &
-          sleep 3
-          service check vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature/default
-          service check vendor.oplus.hardware.touch.IOplusTouch/default
-          killall system_server
-          EOF
-          printf '%s\n' "odm/bin/hw/$NAME 0 2000 0755 capabilities=0x0" "odm/etc/init/$NAME.rc 0 0 0644 capabilities=0x0" "odm/etc/vintf/manifest/$NAME.xml 0 0 0644 capabilities=0x0" "odm/etc/vintf/manifest/$NAME-touch.xml 0 0 0644 capabilities=0x0" > out/fs_config.txt
-          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
-          if [ ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
-            NDK="$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -n1)"
-          fi
-          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          OUT="out/odm/bin/hw/$NAME"
-          "$BIN/aarch64-linux-android29-clang" -O2 -Wall -fPIE -pie -s \
-            -Wl,-z,max-page-size=16384 \
-            -include stdint.h -include stdarg.h -include stdlib.h -include string.h \
-            -include stdio.h -include unistd.h -include fcntl.h -include errno.h \
-            -include time.h -include dirent.h -include pthread.h -include dlfcn.h \
-            -include poll.h -include sys/ioctl.h -include stdbool.h -include android/log.h \
-            -include linux/input.h \
-            -include sys/eventfd.h \
-            src/hal.c -llog -o "$OUT"
-          "$BIN/llvm-readelf" -h "$OUT" | grep -q AArch64
-          "$BIN/llvm-readelf" -d "$OUT" | grep NEEDED
-          if "$BIN/llvm-readelf" -d "$OUT" | grep NEEDED | grep -q 'c++'; then exit 1; fi
-          chmod 755 "$OUT"
+          CC="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          "$CC" -O2 -Wall -Werror -s \
+            -include stdarg.h \
+            -include stdbool.h \
+            -include stdint.h \
+            -include stdio.h \
+            -include stdlib.h \
+            -include string.h \
+            -include time.h \
+            -include unistd.h \
+            -include fcntl.h \
+            -include dlfcn.h \
+            -include pthread.h \
+            -include sys/system_properties.h \
+            -include android/log.h \
+            -include android/binder_ibinder.h \
+            -include android/binder_parcel.h \
+            -include android/binder_status.h \
+            dpf.c -o out/odm/bin/hw/vendor.oplus.hardware.displaypanelfeature-bridge \
+            -lbinder_ndk -llog -ldl
+
       - uses: actions/upload-artifact@v4
         with:
           name: displaypanelfeature-bridge
