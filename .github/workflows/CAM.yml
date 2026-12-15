@@ -1,0 +1,59 @@
+name: sendextcamcmd-dummy
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build
+        run: |
+          mkdir -p out/system_ext/bin out/system_ext/etc/init
+          cat > dummy.c <<'EOF'
+          #include <android/binder_ibinder.h>
+          #include <android/log.h>
+          #include <dlfcn.h>
+          #include <stdbool.h>
+
+          #define NAME "vendor.oplus.hardware.sendextcamcmd.ISendExtCamCmdService"
+          #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "sendextcamcmd-dummy", __VA_ARGS__)
+
+          static void *on_create(void *args) { return args; }
+          static void on_destroy(void *data) { (void)data; }
+          static binder_status_t on_transact(AIBinder *b, transaction_code_t code,
+                                             const AParcel *in, AParcel *out) {
+              (void)b; (void)in; (void)out;
+              LOG("call %u", (unsigned)code);
+              return STATUS_UNKNOWN_TRANSACTION;
+          }
+
+          int main(void) {
+              void *lib = dlopen("libbinder_ndk.so", RTLD_NOW);
+              if (!lib) return 1;
+              int (*add)(AIBinder *, const char *) =
+                  (int (*)(AIBinder *, const char *))dlsym(lib, "AServiceManager_addService");
+              bool (*threads)(uint32_t) =
+                  (bool (*)(uint32_t))dlsym(lib, "ABinderProcess_setThreadPoolMaxThreadCount");
+              void (*join)(void) = (void (*)(void))dlsym(lib, "ABinderProcess_joinThreadPool");
+              if (!add || !threads || !join) return 1;
+              threads(0);
+              AIBinder_Class *cls = AIBinder_Class_define(NAME, on_create, on_destroy, on_transact);
+              int err = add(AIBinder_new(cls, NULL), NAME "/default");
+              LOG("addService=%d", err);
+              if (err) return 1;
+              join();
+              return 1;
+          }
+          EOF
+          "$ANDROID_NDK_LATEST_HOME"/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang \
+            -O2 -Wall dummy.c -o out/system_ext/bin/sendextcamcmd-dummy -lbinder_ndk -llog -ldl
+          cat > out/system_ext/etc/init/sendextcamcmd-dummy.rc <<'EOF'
+          service sendextcamcmd-dummy /system_ext/bin/sendextcamcmd-dummy
+              class hal
+              user cameraserver
+              group camera
+          EOF
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sendextcamcmd-dummy
+          path: out
