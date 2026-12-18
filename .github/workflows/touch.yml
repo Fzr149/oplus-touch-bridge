@@ -1,0 +1,791 @@
+name: touch-hal-bridge
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Source
+        run: |
+          mkdir -p src out
+          cat > src/touch.c <<'EOF'
+          typedef struct AIBinder AIBinder;
+          typedef struct AIBinder_Class AIBinder_Class;
+          typedef struct AParcel AParcel;
+          typedef struct AStatus AStatus;
+          typedef int32_t bstatus_t;
+          typedef bool (*salloc_t)(void*, int32_t, char**);
+          typedef bstatus_t (*ontx_t)(AIBinder*, uint32_t, const AParcel*, AParcel*);
+
+          static struct {
+              AIBinder_Class* (*cdef)(const char*, void* (*)(void*), void (*)(void*), ontx_t);
+              AIBinder* (*bnew)(const AIBinder_Class*, void*);
+              void (*vintf)(AIBinder*);
+              bstatus_t (*add)(AIBinder*, const char*);
+              bool (*setmax)(uint32_t);
+              void (*start)(void);
+              void (*join)(void);
+              bstatus_t (*rd32)(const AParcel*, int32_t*);
+              bstatus_t (*wr32)(AParcel*, int32_t);
+              bstatus_t (*rdstr)(const AParcel*, void*, salloc_t);
+              bstatus_t (*wrstr)(AParcel*, const char*, int32_t);
+              bstatus_t (*rdbin)(const AParcel*, AIBinder**);
+              void (*decref)(AIBinder*);
+              bstatus_t (*wrhdr)(AParcel*, const AStatus*);
+              AStatus* (*stok)(void);
+              void (*stdel)(AStatus*);
+          } B;
+
+          static const char DESC[] = "vendor.oplus.hardware.touch.IOplusTouch";
+          static const char INST[] = "vendor.oplus.hardware.touch.IOplusTouch/default";
+          static const char HASH[] = "ef41c5fab372bb5ad6a417f606845c87cf0e9b17";
+          static const char TAG[] = "touch-bridge";
+
+          enum {
+              T_INIT = 1, T_SUP, T_READ, T_WRITE, T_BT, T_ONEWAY, T_NOTIFY, T_REG, T_UNREG,
+              T_HASH = 0xfffffe, T_VER = 0xffffff
+          };
+
+          static const char* root = "";
+          static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+          static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+          static uint32_t mask;
+          static int applied = -1;
+          static int dozewant;
+          static unsigned gen;
+          static int efd = -1;
+          static int lastx = 540, lasty = 1200;
+          static char evpath[360], evsys[360];
+          static int hasxt;
+          static int ufd = -1;
+          static unsigned char seen[256];
+
+          static void lg(const char* f, ...)
+          {
+              char b[900];
+              va_list a;
+              va_start(a, f);
+              vsnprintf(b, sizeof b, f, a);
+              va_end(a);
+              __android_log_print(ANDROID_LOG_INFO, TAG, "%s", b);
+          }
+
+          static long pl(const char* k, long d, int base)
+          {
+              char v[96];
+              char* e;
+              long r;
+              if (__system_property_get(k, v) <= 0) return d;
+              r = strtol(v, &e, base);
+              return e == v ? d : r;
+          }
+
+          static int rdf(const char* p, char* o, size_t n)
+          {
+              int fd = open(p, O_RDONLY | O_CLOEXEC);
+              ssize_t r;
+              if (fd < 0) return 0;
+              r = read(fd, o, n - 1);
+              close(fd);
+              if (r < 0) return 0;
+              o[r] = 0;
+              while (r > 0 && (o[r - 1] == '\n' || o[r - 1] == ' ')) o[--r] = 0;
+              return 1;
+          }
+
+          static int wrf(const char* p, const char* s)
+          {
+              int fd = open(p, O_WRONLY | O_CLOEXEC);
+              ssize_t r;
+              if (fd < 0) return -1;
+              r = write(fd, s, strlen(s));
+              close(fd);
+              return r < 0 ? -1 : 0;
+          }
+
+          static int cap(const char* f, int bit)
+          {
+              char b[512], *tok[16], *sp, *t;
+              int n = 0, w = bit / 64;
+              unsigned long long v;
+              if (!rdf(f, b, sizeof b)) return 0;
+              for (t = strtok_r(b, " ", &sp); t && n < 16; t = strtok_r(NULL, " ", &sp)) tok[n++] = t;
+              if (w >= n) return 0;
+              v = strtoull(tok[n - 1 - w], NULL, 16);
+              return (int)((v >> (bit % 64)) & 1);
+          }
+
+          static int hasci(const char* h, const char* n)
+          {
+              size_t i, j, hl = strlen(h), nl = strlen(n);
+              for (i = 0; i + nl <= hl; i++) {
+                  for (j = 0; j < nl; j++)
+                      if (tolower((unsigned char)h[i + j]) != n[j]) break;
+                  if (j == nl) return 1;
+              }
+              return 0;
+          }
+
+          static int nameok(const char* n)
+          {
+              static const char* k[] = {"fts", "touch", "goodix", "nvt", "novatek", "synaptics", "himax",
+                                        "ilitek", "gdix", "cyttsp", "elan", "gt9", NULL};
+              int i;
+              if (!strncmp(n, "uinput", 6) || !strncmp(n, "ocb", 3)) return 0;
+              for (i = 0; k[i]; i++)
+                  if (hasci(n, k[i])) return 1;
+              return 0;
+          }
+
+          static void lsdir(const char* d, char* o, size_t n)
+          {
+              DIR* dp = opendir(d);
+              struct dirent* e;
+              size_t l = strlen(o);
+              if (!dp) return;
+              while ((e = readdir(dp)) != NULL) {
+                  if (e->d_name[0] == '.') continue;
+                  if (l + strlen(e->d_name) + 2 >= n) break;
+                  l += (size_t)snprintf(o + l, n - l, "%s ", e->d_name);
+              }
+              closedir(dp);
+          }
+
+          static void discover(void)
+          {
+              int i, best = 0;
+              char p[320], nm[96], q[320];
+              evpath[0] = 0;
+              evsys[0] = 0;
+              for (i = 0; i < 64; i++) {
+                  DIR* dp;
+                  struct dirent* e;
+                  int score;
+                  snprintf(p, sizeof p, "%s/sys/class/input/input%d/name", root, i);
+                  if (!rdf(p, nm, sizeof nm) || !nameok(nm)) continue;
+                  snprintf(p, sizeof p, "%s/sys/class/input/input%d/capabilities/abs", root, i);
+                  score = cap(p, 53) ? 2 : 1;
+                  if (score <= best) continue;
+                  snprintf(q, sizeof q, "%s/sys/class/input/input%d", root, i);
+                  dp = opendir(q);
+                  if (!dp) continue;
+                  while ((e = readdir(dp)) != NULL) {
+                      if (!strncmp(e->d_name, "event", 5)) {
+                          best = score;
+                          snprintf(evpath, sizeof evpath, "%s/dev/input/%s", root, e->d_name);
+                          snprintf(evsys, sizeof evsys, "%s", q);
+                          break;
+                      }
+                  }
+                  closedir(dp);
+              }
+              snprintf(p, sizeof p, "%s/dev/xiaomi-touch", root);
+              hasxt = access(p, F_OK) == 0;
+          }
+
+          static void dumpnodes(void)
+          {
+              char line[900], d[760];
+              DIR* dp;
+              struct dirent* e;
+              lg("touch evdev=%s xiaomi-touch=%d", evpath[0] ? evpath : "none", hasxt);
+              snprintf(d, sizeof d, "%s/sys/class/touch", root);
+              dp = opendir(d);
+              if (dp) {
+                  while ((e = readdir(dp)) != NULL) {
+                      if (e->d_name[0] == '.') continue;
+                      line[0] = 0;
+                      snprintf(d, sizeof d, "%s/sys/class/touch/%s", root, e->d_name);
+                      lsdir(d, line, sizeof line);
+                      lg("class/touch/%s: %s", e->d_name, line);
+                  }
+                  closedir(dp);
+              }
+              if (evsys[0]) {
+                  line[0] = 0;
+                  snprintf(d, sizeof d, "%s/device", evsys);
+                  lsdir(d, line, sizeof line);
+                  lg("input device: %s", line);
+              }
+          }
+
+          static int synset(int v)
+          {
+              struct input_event e;
+              int fd;
+              ssize_t r;
+              if (!evpath[0]) return -1;
+              fd = open(evpath, O_WRONLY | O_CLOEXEC);
+              if (fd < 0) return -1;
+              memset(&e, 0, sizeof e);
+              e.type = EV_SYN;
+              e.code = SYN_CONFIG;
+              e.value = v;
+              r = write(fd, &e, sizeof e);
+              close(fd);
+              return r == (ssize_t)sizeof e ? 0 : -1;
+          }
+
+          static int xtset(int mode, int v)
+          {
+              static int buf[512];
+              char p[200];
+              int fd, r;
+              snprintf(p, sizeof p, "%s/dev/xiaomi-touch", root);
+              fd = open(p, O_RDWR | O_CLOEXEC);
+              if (fd < 0) return -1;
+              memset(buf, 0, sizeof buf);
+              buf[0] = mode;
+              buf[1] = v;
+              r = ioctl(fd, 0x5400, buf);
+              close(fd);
+              return r;
+          }
+
+          static int nodeset(int on)
+          {
+              static const char* nw[] = {"/sys/touchscreen/double_tap", "/proc/tp_gesture",
+                                         "/proc/touchpanel/double_tap_enable", NULL};
+              char p[200];
+              int i, n = 0;
+              for (i = 0; nw[i]; i++) {
+                  snprintf(p, sizeof p, "%s%s", root, nw[i]);
+                  if (access(p, W_OK) == 0 && wrf(p, on ? "1" : "0") == 0) n++;
+              }
+              return n;
+          }
+
+          static void arm(int on)
+          {
+              int rs = -9, rx = -9, rn;
+              if (on == applied) return;
+              if (!evpath[0]) discover();
+              if (pl("vendor.touchbridge.syn", 1, 10)) rs = synset(on ? 5 : 4);
+              if (hasxt && pl("vendor.touchbridge.xt", 1, 10)) rx = xtset(14, on);
+              rn = nodeset(on);
+              applied = on;
+              lg("dt2w=%d syn=%d xt=%d nodes=%d", on, rs, rx, rn);
+          }
+
+          typedef struct {
+              int slot, cx, cy, x0, y0, down, moved, multi, have, px, py, nd, nu;
+              long long td, tu;
+          } tap_t;
+
+          static int feed(tap_t* t, const struct input_event* e, int need)
+          {
+              long long ms = (long long)e->time.tv_sec * 1000 + e->time.tv_usec / 1000;
+              int fire = 0;
+              if (e->type == EV_ABS) {
+                  if (e->code == ABS_MT_SLOT) {
+                      t->slot = e->value;
+                  } else if (e->code == ABS_MT_TRACKING_ID) {
+                      if (t->slot == 0) {
+                          if (e->value >= 0) t->nd = 1;
+                          else t->nu = 1;
+                      } else if (e->value >= 0) {
+                          t->multi = 1;
+                      }
+                  } else if (e->code == ABS_MT_POSITION_X && t->slot == 0) {
+                      t->cx = e->value;
+                  } else if (e->code == ABS_MT_POSITION_Y && t->slot == 0) {
+                      t->cy = e->value;
+                  }
+              } else if (e->type == EV_SYN && e->code == SYN_REPORT) {
+                  if (t->nd) {
+                      t->down = 1;
+                      t->x0 = t->cx;
+                      t->y0 = t->cy;
+                      t->moved = 0;
+                      t->td = ms;
+                  } else if (t->down && (abs(t->cx - t->x0) > 100 || abs(t->cy - t->y0) > 100)) {
+                      t->moved = 1;
+                  }
+                  if (t->nu && t->down) {
+                      t->down = 0;
+                      if (!t->moved && !t->multi && ms - t->td <= 400) {
+                          if (need == 1) {
+                              fire = 1;
+                          } else if (t->have && t->td - t->tu <= 500 && abs(t->x0 - t->px) <= 200 &&
+                                     abs(t->y0 - t->py) <= 200) {
+                              fire = 1;
+                              t->have = 0;
+                          } else {
+                              t->have = 1;
+                              t->tu = ms;
+                              t->px = t->x0;
+                              t->py = t->y0;
+                          }
+                      } else {
+                          t->have = 0;
+                      }
+                      t->multi = 0;
+                      if (fire) {
+                          lastx = t->x0;
+                          lasty = t->y0;
+                      }
+                  }
+                  t->nd = 0;
+                  t->nu = 0;
+              }
+              return fire;
+          }
+
+          static void uopen(void)
+          {
+              struct uinput_setup s;
+              char p[200];
+              if (ufd >= 0) return;
+              snprintf(p, sizeof p, "%s/dev/uinput", root);
+              ufd = open(p, O_WRONLY | O_CLOEXEC);
+              if (ufd < 0) {
+                  snprintf(p, sizeof p, "%s/dev/input/uinput", root);
+                  ufd = open(p, O_WRONLY | O_CLOEXEC);
+              }
+              if (ufd < 0) return;
+              ioctl(ufd, UI_SET_EVBIT, EV_KEY);
+              ioctl(ufd, UI_SET_KEYBIT, KEY_WAKEUP);
+              memset(&s, 0, sizeof s);
+              s.id.bustype = BUS_VIRTUAL;
+              snprintf(s.name, sizeof s.name, "ocb-wake");
+              ioctl(ufd, UI_DEV_SETUP, &s);
+              ioctl(ufd, UI_DEV_CREATE);
+              usleep(200000);
+          }
+
+          static void wake(int fd, int viafts)
+          {
+              struct input_event e[4];
+              int w = viafts ? fd : ufd;
+              memset(e, 0, sizeof e);
+              e[0].type = EV_KEY;
+              e[0].code = KEY_WAKEUP;
+              e[0].value = 1;
+              e[1].type = EV_SYN;
+              e[2].type = EV_KEY;
+              e[2].code = KEY_WAKEUP;
+              e[3].type = EV_SYN;
+              if (w >= 0 && write(w, e, sizeof e) == (ssize_t)sizeof e) lg("wake injected via %s", viafts ? "evdev" : "uinput");
+              else lg("wake inject failed");
+          }
+
+          static int want(void)
+          {
+              int w;
+              pthread_mutex_lock(&mu);
+              w = dozewant;
+              pthread_mutex_unlock(&mu);
+              return w;
+          }
+
+          static void watch(void)
+          {
+              char c[760];
+              int fd, ck = CLOCK_MONOTONIC, need, viafts, err = 0;
+              unsigned g0;
+              tap_t t;
+              struct pollfd p[2];
+              pthread_mutex_lock(&mu);
+              g0 = gen;
+              pthread_mutex_unlock(&mu);
+              if (!evpath[0]) discover();
+              fd = open(evpath, O_RDWR | O_CLOEXEC);
+              if (fd < 0) {
+                  lg("doze monitor: open failed");
+                  pthread_mutex_lock(&mu);
+                  if (gen == g0) dozewant = 0;
+                  pthread_mutex_unlock(&mu);
+                  return;
+              }
+              ioctl(fd, EVIOCSCLOCKID, &ck);
+              snprintf(c, sizeof c, "%s/capabilities/key", evsys);
+              viafts = cap(c, KEY_WAKEUP);
+              if (!viafts) uopen();
+              need = (int)pl("vendor.touchbridge.doze_taps", 2, 10);
+              memset(&t, 0, sizeof t);
+              p[0].fd = fd;
+              p[0].events = POLLIN;
+              p[1].fd = efd;
+              p[1].events = POLLIN;
+              lg("doze monitor on, taps=%d", need);
+              while (want()) {
+                  int r;
+                  p[0].revents = 0;
+                  p[1].revents = 0;
+                  r = poll(p, 2, -1);
+                  if (r < 0) {
+                      if (errno == EINTR) continue;
+                      err = 1;
+                      break;
+                  }
+                  if (p[1].revents & POLLIN) {
+                      uint64_t u;
+                      if (read(efd, &u, sizeof u) < 0) u = 0;
+                  }
+                  if (p[0].revents & POLLIN) {
+                      struct input_event e[32];
+                      ssize_t n = read(fd, e, sizeof e);
+                      ssize_t i;
+                      if (n <= 0) {
+                          if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+                          err = 1;
+                          break;
+                      }
+                      for (i = 0; i < n / (ssize_t)sizeof e[0]; i++)
+                          if (feed(&t, &e[i], need)) wake(fd, viafts);
+                  }
+                  if (p[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                      err = 1;
+                      break;
+                  }
+              }
+              close(fd);
+              if (err) {
+                  lg("doze monitor stopped on error");
+                  pthread_mutex_lock(&mu);
+                  if (gen == g0) dozewant = 0;
+                  pthread_mutex_unlock(&mu);
+              } else {
+                  lg("doze monitor off");
+              }
+          }
+
+          static void* mon(void* a)
+          {
+              (void)a;
+              for (;;) {
+                  pthread_mutex_lock(&mu);
+                  while (!dozewant) pthread_cond_wait(&cv, &mu);
+                  pthread_mutex_unlock(&mu);
+                  watch();
+              }
+              return NULL;
+          }
+
+          static void setdoze(int w)
+          {
+              if (w == dozewant) return;
+              dozewant = w;
+              gen++;
+              if (w) {
+                  pthread_cond_signal(&cv);
+              } else if (efd >= 0) {
+                  uint64_t one = 1;
+                  if (write(efd, &one, sizeof one) < 0) one = 0;
+              }
+          }
+
+          static uint32_t dtm(void) { return (uint32_t)pl("vendor.touchbridge.dt2w_mask", 2, 16); }
+          static uint32_t zm(void) { return (uint32_t)pl("vendor.touchbridge.doze_mask", 0x10000, 16); }
+
+          static int sup(int d, int f)
+          {
+              if (d != 0) return -2;
+              if (f == 1 || f == 2 || f == 21 || f == 39) return 1;
+              if (!seen[f & 255]) {
+                  seen[f & 255] = 1;
+                  lg("unmapped node flag %d (support probe)", f);
+              }
+              return -2;
+          }
+
+          static void nread(int d, int f, char* o, size_t n)
+          {
+              pthread_mutex_lock(&mu);
+              if (d == 0 && f == 1) {
+                  snprintf(o, n, "%d", (mask & dtm()) ? 1 : 0);
+              } else if (d == 0 && f == 21) {
+                  snprintf(o, n, "%x", mask);
+              } else if (d == 0 && f == 2) {
+                  snprintf(o, n, "1,%d:%d,%d:%d,%d:%d,%d:%d,%d:%d,%d:%d,%d:%d,0", lastx, lasty, lastx, lasty,
+                           lastx, lasty, lastx, lasty, lastx, lasty, lastx, lasty, lastx, lasty);
+              } else {
+                  snprintf(o, n, "0");
+                  if (!seen[f & 255]) {
+                      seen[f & 255] = 1;
+                      lg("unmapped node flag %d (read)", f);
+                  }
+              }
+              pthread_mutex_unlock(&mu);
+          }
+
+          static int nwrite(int d, int f, const char* s)
+          {
+              unsigned long v;
+              int on, dz;
+              if (!s) return -1;
+              if (d != 0 || (f != 1 && f != 21)) {
+                  if (!seen[f & 255]) {
+                      seen[f & 255] = 1;
+                      lg("unmapped node flag %d (write)", f);
+                  }
+                  return (int)strlen(s);
+              }
+              v = strtoul(s, NULL, f == 21 ? 16 : 10);
+              pthread_mutex_lock(&mu);
+              if (f == 1) {
+                  if (v == 0) mask &= ~dtm();
+                  else if (v == 1) mask |= dtm();
+              } else {
+                  mask = (uint32_t)v;
+              }
+              on = (mask & dtm()) != 0;
+              dz = (mask & zm()) != 0 && pl("vendor.touchbridge.doze_taps", 2, 10) > 0;
+              arm(on);
+              setdoze(dz);
+              pthread_mutex_unlock(&mu);
+              if (pl("vendor.touchbridge.log", 0, 10))
+                  lg("write flag=%d val=%s mask=%x", f, s, (unsigned)mask);
+              return (int)strlen(s);
+          }
+
+          static bool salloc(void* d, int32_t n, char** b)
+          {
+              char** s = (char**)d;
+              char* p;
+              if (n < 0) {
+                  *s = NULL;
+                  return true;
+              }
+              p = calloc((size_t)n + 2, 1);
+              if (!p) return false;
+              *s = p;
+              *b = p;
+              return true;
+          }
+
+          static bstatus_t okhdr(AParcel* o)
+          {
+              AStatus* s = B.stok();
+              bstatus_t r = B.wrhdr(o, s);
+              B.stdel(s);
+              return r;
+          }
+
+          static bstatus_t rintr(AParcel* o, int32_t v)
+          {
+              bstatus_t r = okhdr(o);
+              return r ? r : B.wr32(o, v);
+          }
+
+          static bstatus_t ontx(AIBinder* b, uint32_t c, const AParcel* in, AParcel* out)
+          {
+              int32_t d = 0, f = 0;
+              char* s = NULL;
+              char buf[160];
+              bstatus_t r;
+              (void)b;
+              switch (c) {
+              case T_VER:
+                  return rintr(out, 2);
+              case T_HASH: {
+                  char h[96];
+                  r = okhdr(out);
+                  if (r) return r;
+                  if (__system_property_get("vendor.touchbridge.hash", h) <= 0) snprintf(h, sizeof h, "%s", HASH);
+                  return B.wrstr(out, h, (int32_t)strlen(h));
+              }
+              case T_INIT:
+              case T_NOTIFY:
+                  return rintr(out, 0);
+              case T_SUP:
+                  if (B.rd32(in, &d) || B.rd32(in, &f)) return -22;
+                  return rintr(out, sup(d, f));
+              case T_READ:
+                  if (B.rd32(in, &d) || B.rd32(in, &f)) return -22;
+                  nread(d, f, buf, sizeof buf);
+                  r = okhdr(out);
+                  if (r) return r;
+                  return B.wrstr(out, buf, (int32_t)strlen(buf));
+              case T_WRITE:
+              case T_BT:
+              case T_ONEWAY:
+                  if (B.rd32(in, &d) || B.rd32(in, &f) || B.rdstr(in, &s, salloc)) {
+                      free(s);
+                      return -22;
+                  }
+                  r = 0;
+                  if (c != T_BT) r = nwrite(d, f, s);
+                  free(s);
+                  if (c == T_ONEWAY) return 0;
+                  return rintr(out, r);
+              case T_REG:
+              case T_UNREG: {
+                  AIBinder* cb = NULL;
+                  if (B.rdbin(in, &cb) == 0 && cb) B.decref(cb);
+                  return rintr(out, 0);
+              }
+              default:
+                  return -74;
+              }
+          }
+
+          static int dummy;
+          static void* cr(void* a) { (void)a; return &dummy; }
+          static void ds(void* a) { (void)a; }
+
+          static void* sym(void* h, const char* n)
+          {
+              void* p = dlsym(h, n);
+              if (!p) lg("missing symbol %s", n);
+              return p;
+          }
+
+          typedef struct {
+              char name[72];
+              long long pst, act, tot;
+              long long cnt;
+          } ws_t;
+
+          static int wcmp(const void* a, const void* b)
+          {
+              const ws_t* x = a;
+              const ws_t* y = b;
+              if (x->pst != y->pst) return x->pst < y->pst ? 1 : -1;
+              return x->tot < y->tot ? 1 : (x->tot > y->tot ? -1 : 0);
+          }
+
+          static long long rll(const char* d, const char* n)
+          {
+              char p[800], v[64];
+              snprintf(p, sizeof p, "%s/%s", d, n);
+              return rdf(p, v, sizeof v) ? atoll(v) : -1;
+          }
+
+          static void diag(void)
+          {
+              static ws_t w[512];
+              char p[800], v[256];
+              int i, n = 0;
+              static const char* ss[] = {"success", "fail", "failed_prepare", "failed_suspend",
+                                         "failed_freeze", "last_failed_dev", "last_failed_errno", NULL};
+              discover();
+              dumpnodes();
+              printf("evdev=%s xiaomi-touch=%d\n", evpath[0] ? evpath : "none", hasxt);
+              for (i = 0; ss[i]; i++) {
+                  snprintf(p, sizeof p, "%s/sys/power/suspend_stats/%s", root, ss[i]);
+                  if (rdf(p, v, sizeof v)) printf("suspend_stats.%s=%s\n", ss[i], v);
+              }
+              snprintf(p, sizeof p, "%s/sys/power/wake_lock", root);
+              if (rdf(p, v, sizeof v)) printf("wake_lock=%s\n", v);
+              for (i = 0; i < 512 && n < 512; i++) {
+                  char d[760];
+                  snprintf(d, sizeof d, "%s/sys/class/wakeup/wakeup%d", root, i);
+                  snprintf(p, sizeof p, "%s/name", d);
+                  if (!rdf(p, v, sizeof v)) continue;
+                  snprintf(w[n].name, sizeof w[n].name, "%.70s", v);
+                  w[n].pst = rll(d, "prevent_suspend_time_ms");
+                  w[n].act = rll(d, "active_time_ms");
+                  w[n].tot = rll(d, "total_time_ms");
+                  w[n].cnt = rll(d, "wakeup_count");
+                  n++;
+              }
+              qsort(w, (size_t)n, sizeof w[0], wcmp);
+              for (i = 0; i < n && i < 12; i++)
+                  printf("ws prevent=%lld active=%lld total=%lld wakeups=%lld %s\n", w[i].pst, w[i].act,
+                         w[i].tot, w[i].cnt, w[i].name);
+          }
+
+          int main(int argc, char** argv)
+          {
+              const char* lib = getenv("TB_BINDER");
+              const char* r = getenv("TB_ROOT");
+              void* h;
+              AIBinder_Class* c;
+              AIBinder* b;
+              pthread_t th;
+              bstatus_t st;
+              if (r) root = r;
+              if (argc > 1 && !strcmp(argv[1], "--diag")) {
+                  diag();
+                  return 0;
+              }
+              signal(SIGPIPE, SIG_IGN);
+              h = dlopen(lib ? lib : "libbinder_ndk.so", RTLD_NOW);
+              if (!h) {
+                  lg("dlopen libbinder_ndk failed");
+                  return 1;
+              }
+              B.cdef = sym(h, "AIBinder_Class_define");
+              B.bnew = sym(h, "AIBinder_new");
+              B.vintf = dlsym(h, "AIBinder_markVintfStability");
+              B.add = sym(h, "AServiceManager_addService");
+              B.setmax = sym(h, "ABinderProcess_setThreadPoolMaxThreadCount");
+              B.start = sym(h, "ABinderProcess_startThreadPool");
+              B.join = sym(h, "ABinderProcess_joinThreadPool");
+              B.rd32 = sym(h, "AParcel_readInt32");
+              B.wr32 = sym(h, "AParcel_writeInt32");
+              B.rdstr = sym(h, "AParcel_readString");
+              B.wrstr = sym(h, "AParcel_writeString");
+              B.rdbin = sym(h, "AParcel_readStrongBinder");
+              B.decref = sym(h, "AIBinder_decStrong");
+              B.wrhdr = sym(h, "AParcel_writeStatusHeader");
+              B.stok = sym(h, "AStatus_newOk");
+              B.stdel = sym(h, "AStatus_delete");
+              if (!B.cdef || !B.bnew || !B.add || !B.rd32 || !B.wr32 || !B.rdstr || !B.wrstr || !B.rdbin ||
+                  !B.decref || !B.wrhdr || !B.stok || !B.stdel || !B.setmax || !B.start || !B.join)
+                  return 1;
+              efd = eventfd(0, EFD_CLOEXEC);
+              discover();
+              dumpnodes();
+              pthread_create(&th, NULL, mon, NULL);
+              B.setmax(3);
+              c = B.cdef(DESC, cr, ds, ontx);
+              b = c ? B.bnew(c, NULL) : NULL;
+              if (!b) {
+                  lg("binder class/new failed");
+                  return 1;
+              }
+              if (B.vintf) B.vintf(b);
+              st = B.add(b, INST);
+              lg("registered %s status=%d", INST, (int)st);
+              if (st) return 1;
+              B.start();
+              B.join();
+              return 0;
+          }
+          EOF
+      - name: Build
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}}"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          INC=""
+          for h in stdio.h stdlib.h string.h unistd.h fcntl.h errno.h dirent.h pthread.h poll.h stdint.h stdbool.h ctype.h time.h signal.h stdarg.h dlfcn.h sys/ioctl.h sys/stat.h sys/types.h sys/eventfd.h linux/input.h linux/uinput.h android/log.h sys/system_properties.h; do
+            INC="$INC -include $h"
+          done
+          "$BIN/aarch64-linux-android29-clang" -std=gnu17 -O2 -fPIE -pie -Wall -Wno-deprecated-declarations $INC src/touch.c -o out/vendor.oplus.hardware.touch-V2-service -ldl -llog
+          "$BIN/llvm-strip" out/vendor.oplus.hardware.touch-V2-service
+          test -s out/vendor.oplus.hardware.touch-V2-service
+      - name: Package
+        run: |
+          mkdir -p pkg/odm/bin/hw pkg/odm/etc/init pkg/odm/etc/vintf/manifest
+          install -m 0755 out/vendor.oplus.hardware.touch-V2-service pkg/odm/bin/hw/
+          cat > pkg/odm/etc/init/vendor.oplus.hardware.touch-V2-service.rc <<'EOF'
+          service oplus_touch_bridge /odm/bin/hw/vendor.oplus.hardware.touch-V2-service
+              class hal
+              user root
+              group root system input
+              seclabel u:r:shell:s0
+          EOF
+          cat > pkg/odm/etc/vintf/manifest/vendor.oplus.hardware.touch.xml <<'EOF'
+          <manifest version="1.0" type="device">
+              <hal format="aidl">
+                  <name>vendor.oplus.hardware.touch</name>
+                  <version>2</version>
+                  <fqname>IOplusTouch/default</fqname>
+              </hal>
+          </manifest>
+          EOF
+          cat > pkg/fs_config.txt <<'EOF'
+          odm/bin/hw 0 2000 0755 capabilities=0x0
+          odm/bin/hw/vendor.oplus.hardware.touch-V2-service 0 2000 0755 capabilities=0x0
+          odm/etc/init 0 0 0755 capabilities=0x0
+          odm/etc/init/vendor.oplus.hardware.touch-V2-service.rc 0 0 0644 capabilities=0x0
+          odm/etc/vintf/manifest 0 0 0755 capabilities=0x0
+          odm/etc/vintf/manifest/vendor.oplus.hardware.touch.xml 0 0 0644 capabilities=0x0
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: touch-hal-bridge
+          path: pkg
