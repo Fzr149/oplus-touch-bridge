@@ -53,6 +53,7 @@ jobs:
           static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
           static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
           static uint32_t mask;
+          static int master = 1;
           static int applied = -1;
           static int dozewant;
           static unsigned gen;
@@ -496,7 +497,7 @@ jobs:
           {
               pthread_mutex_lock(&mu);
               if (d == 0 && f == 1) {
-                  snprintf(o, n, "%d", (mask & dtm()) ? 1 : 0);
+                  snprintf(o, n, "%d", master);
               } else if (d == 0 && f == 21) {
                   snprintf(o, n, "%x", mask);
               } else if (d == 0 && f == 2) {
@@ -517,6 +518,7 @@ jobs:
               unsigned long v;
               int on, dz;
               uint32_t old;
+              int om;
               if (!s) return -1;
               if (d != 0 || (f != 1 && f != 21)) {
                   if (!seen[f & 255]) {
@@ -528,19 +530,20 @@ jobs:
               v = strtoul(s, NULL, f == 21 ? 16 : 10);
               pthread_mutex_lock(&mu);
               old = mask;
+              om = master;
               if (f == 1) {
-                  if (v == 0) mask &= ~dtm();
-                  else if (v == 1) mask |= dtm();
+                  if (v == 0) master = 0;
+                  else if (v == 1) master = 1;
               } else {
                   mask = (uint32_t)v;
               }
-              on = (mask & dtm()) != 0;
+              on = master && (mask & dtm()) != 0;
               dz = (mask & zm()) != 0 && pl("vendor.touchbridge.doze_taps", 2, 10) > 0;
               arm(on);
               setdoze(dz);
-              if (old != mask || pl("vendor.touchbridge.log", 0, 10))
-                  lg("write flag=%d val=%s mask %x->%x uid=%d pid=%d", f, s, (unsigned)old, (unsigned)mask,
-                     B.cuid ? (int)B.cuid() : -1, B.cpid ? (int)B.cpid() : -1);
+              if (old != mask || om != master || pl("vendor.touchbridge.log", 0, 10))
+                  lg("write flag=%d val=%s mask %x->%x master=%d on=%d uid=%d pid=%d", f, s, (unsigned)old,
+                     (unsigned)mask, master, on, B.cuid ? (int)B.cuid() : -1, B.cpid ? (int)B.cpid() : -1);
               pthread_mutex_unlock(&mu);
               return (int)strlen(s);
           }
