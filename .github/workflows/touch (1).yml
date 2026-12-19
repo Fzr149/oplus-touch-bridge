@@ -309,10 +309,18 @@ jobs:
                   closedir(dp);
               }
               if (evsys[0]) {
+                  char v1[64], v2[64];
                   line[0] = 0;
                   snprintf(d, sizeof d, "%s/device", evsys);
                   lsdir(d, line, sizeof line);
                   lg("input device: %s", line);
+                  v1[0] = 0;
+                  v2[0] = 0;
+                  snprintf(d, sizeof d, "%s/device/fts_gesture_mode", evsys);
+                  rdf(d, v1, sizeof v1);
+                  snprintf(d, sizeof d, "%s/device/fts_gesture_bm", evsys);
+                  rdf(d, v2, sizeof v2);
+                  lg("fts_gesture_mode=[%s] fts_gesture_bm=[%s]", v1, v2);
               }
           }
 
@@ -365,9 +373,25 @@ jobs:
                   if (xtio(3, m, 0, &lo) < 0) lo = 0;
                   if (xtio(4, m, 0, &hi) < 0) hi = 0;
                   if (!c && !d && !lo && !hi) continue;
+                  if (c == -1 && d == -1 && lo == -1 && hi == -1) continue;
                   xts[m] = 1;
                   l += (size_t)snprintf(o + l, n - l, "%d:%d/%d/%d/%d ", m, c, d, lo, hi);
               }
+          }
+
+          static int gmset(int on, char* rb, size_t n)
+          {
+              char p[420];
+              char* q;
+              rb[0] = 0;
+              if (!evsys[0]) return -1;
+              snprintf(p, sizeof p, "%s/device/fts_gesture_mode", evsys);
+              if (access(p, W_OK) != 0) return -1;
+              if (wrf(p, on ? "1" : "0") != 0) return -2;
+              if (rdf(p, rb, n))
+                  for (q = rb; *q; q++)
+                      if (*q == '\n') *q = ' ';
+              return 0;
           }
 
           static int nodeset(int on)
@@ -385,14 +409,16 @@ jobs:
 
           static void arm(int on)
           {
-              int rs = -9, rx = -9, rn;
+              int rs = -9, rx = -9, rn, rg;
+              char gb[64];
               if (on == applied) return;
               if (!evpath[0]) discover();
               if (pl("vendor.touchbridge.syn", 1, 10)) rs = synset(on ? 5 : 4);
               if (hasxt && xts[14] && pl("vendor.touchbridge.xt", 1, 10)) rx = xtset(14, on);
               rn = nodeset(on);
+              rg = gmset(on, gb, sizeof gb);
               applied = on;
-              lg("dt2w=%d syn=%d xt=%d nodes=%d", on, rs, rx, rn);
+              lg("dt2w=%d syn=%d xt=%d nodes=%d fts_gesture_mode=%d[%s]", on, rs, rx, rn, rg, gb);
           }
 
           typedef struct {
@@ -611,7 +637,7 @@ jobs:
               if (d != 0) return -1;
               if (f == 1 || f == 2 || f == 21 || f == 39) return 1;
               if ((f == 26 || f == 183) && xts[0]) return 1;
-              if (f == 5 && xts[5]) return 1;
+              if (f == 5 && xts[8]) return 1;
               once(f, "(support probe)");
               return -1;
           }
@@ -669,7 +695,7 @@ jobs:
                   int m = g == 1 ? 1 : g == 2 ? 3 : 0;
                   pthread_mutex_lock(&mu);
                   snprintf(c5, sizeof c5, "%d", (int)g);
-                  if (xts[5]) xtset(5, m);
+                  if (xts[8]) xtset(8, m);
                   pthread_mutex_unlock(&mu);
                   lg("oplus_tp_direction=%d -> orientation %d", (int)g, m);
                   return (int)strlen(s);
