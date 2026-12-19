@@ -59,7 +59,6 @@ jobs:
           static int gwant = -1;
           static pthread_cond_t gcv = PTHREAD_COND_INITIALIZER;
           static pthread_mutex_t dmu = PTHREAD_MUTEX_INITIALIZER;
-          static char gpath[420];
           static int dozewant;
           static unsigned gen;
           static int efd = -1;
@@ -71,6 +70,9 @@ jobs:
           static unsigned char xts[64];
           static char c26[16] = "0", c5[16] = "0", c183[16] = "0";
           static char invstr[900];
+          static int touched;
+          static const char* SPATH[] = {"/data/vendor/touchbridge.state", "/data/local/tmp/.touchbridge.state", NULL};
+          static const char GNODE[] = "/sys/bus/i2c/devices/1-0038/fts_gesture_mode";
 
           static void xtinv(char* o, size_t n);
           static void lg(const char* f, ...);
@@ -428,13 +430,10 @@ jobs:
           static void applyhw(int on)
           {
               int rs = -9, rx = -9, rn;
-              char ep[360], es[360];
               if (pl("vendor.touchbridge.syn", 1, 10)) rs = synset(on ? 5 : 4);
               if (hasxt && xts[14] && pl("vendor.touchbridge.xt", 1, 10)) rx = xtset(14, on);
               rn = nodeset(on);
-              evget(ep, sizeof ep, es, sizeof es);
               pthread_mutex_lock(&mu);
-              snprintf(gpath, sizeof gpath, "%s/device/fts_gesture_mode", es);
               gwant = on;
               pthread_cond_signal(&gcv);
               pthread_mutex_unlock(&mu);
@@ -444,22 +443,39 @@ jobs:
           static void persist(int on)
           {
               char p[300];
-              int fd;
-              ssize_t r;
-              snprintf(p, sizeof p, "%s/data/vendor/touchbridge.state", root);
-              fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-              if (fd < 0) return;
-              r = write(fd, on ? "1\n" : "0\n", 2);
-              close(fd);
-              if (r != 2) lg("state save failed");
+              int i, ok = 0;
+              for (i = 0; SPATH[i]; i++) {
+                  int fd;
+                  ssize_t r;
+                  snprintf(p, sizeof p, "%s%s", root, SPATH[i]);
+                  fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                  if (fd < 0) {
+                      lg("state open %s errno=%d", SPATH[i], errno);
+                      continue;
+                  }
+                  r = write(fd, on ? "1\n" : "0\n", 2);
+                  close(fd);
+                  if (r == 2) ok++;
+                  else lg("state write %s errno=%d", SPATH[i], errno);
+              }
+              lg("state saved %d paths_ok=%d", on, ok);
           }
 
           static int loadstate(void)
           {
               char p[300], v[16];
-              snprintf(p, sizeof p, "%s/data/vendor/touchbridge.state", root);
-              if (!rdf(p, v, sizeof v)) return -1;
-              return v[0] == '1' ? 1 : 0;
+              struct stat st;
+              long best = -1;
+              int i, r = -1;
+              for (i = 0; SPATH[i]; i++) {
+                  snprintf(p, sizeof p, "%s%s", root, SPATH[i]);
+                  if (stat(p, &st) != 0 || !rdf(p, v, sizeof v)) continue;
+                  if ((long)st.st_mtime > best) {
+                      best = (long)st.st_mtime;
+                      r = v[0] == '1' ? 1 : 0;
+                  }
+              }
+              return r;
           }
 
           static void* applier(void* a)
@@ -492,22 +508,43 @@ jobs:
           {
               (void)a;
               for (;;) {
-                  char p[420], gb[64];
-                  int v, r;
+                  char p[420], gb[64], ep[360], es[360];
+                  int v, r = -1, k, nw;
                   long ms;
                   struct timespec t0, t1;
                   pthread_mutex_lock(&mu);
                   while (gwant < 0) pthread_cond_wait(&gcv, &mu);
                   v = gwant;
                   gwant = -1;
-                  snprintf(p, sizeof p, "%s", gpath);
                   pthread_mutex_unlock(&mu);
                   lg("fts_gesture_mode write %d", v);
                   clock_gettime(CLOCK_MONOTONIC, &t0);
-                  r = gmset(p, v, gb, sizeof gb);
+                  gb[0] = 0;
+                  for (k = 0; k < 40; k++) {
+                      evget(ep, sizeof ep, es, sizeof es);
+                      if (!es[0]) {
+                          discover();
+                          evget(ep, sizeof ep, es, sizeof es);
+                      }
+                      r = -1;
+                      if (es[0]) {
+                          snprintf(p, sizeof p, "%s/device/fts_gesture_mode", es);
+                          r = gmset(p, v, gb, sizeof gb);
+                      }
+                      if (r) {
+                          snprintf(p, sizeof p, "%s%s", root, GNODE);
+                          r = gmset(p, v, gb, sizeof gb);
+                      }
+                      if (!r) break;
+                      usleep(500000);
+                      pthread_mutex_lock(&mu);
+                      nw = gwant >= 0;
+                      pthread_mutex_unlock(&mu);
+                      if (nw) break;
+                  }
                   clock_gettime(CLOCK_MONOTONIC, &t1);
                   ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
-                  lg("fts_gesture_mode=%d rc=%d [%s] %ldms", v, r, gb, ms);
+                  lg("fts_gesture_mode=%d rc=%d [%s] tries=%d %ldms", v, r, gb, k + 1, ms);
               }
               return NULL;
           }
@@ -738,6 +775,73 @@ jobs:
               return ts.tv_sec >= pl("vendor.touchbridge.gate_secs", 300, 10);
           }
 
+          static int bootdone(void)
+          {
+              char v[96];
+              return __system_property_get("sys.boot_completed", v) > 0 && !strcmp(v, "1");
+          }
+
+          static void reassert(const char* why)
+          {
+              int w;
+              pthread_mutex_lock(&mu);
+              w = dwant;
+              if (w == 1) {
+                  have = -1;
+                  pthread_cond_signal(&acv);
+              }
+              pthread_mutex_unlock(&mu);
+              lg("reassert dt2w=%d (%s)", w, why);
+          }
+
+          static void adopt(int ls)
+          {
+              pthread_mutex_lock(&mu);
+              if (!touched) {
+                  saved = ls;
+                  if (ls == 1) {
+                      mask |= dtm();
+                      if (dwant != 1) {
+                          dwant = 1;
+                          pthread_cond_signal(&acv);
+                      }
+                  }
+              }
+              pthread_mutex_unlock(&mu);
+              lg("boot state dt2w=%d (%s)", ls == 1, ls < 0 ? "none" : "saved");
+          }
+
+          static void* loader(void* a)
+          {
+              int i, ls;
+              (void)a;
+              for (i = 0; i < 120; i++) {
+                  usleep(500000);
+                  ls = loadstate();
+                  if (ls >= 0) {
+                      adopt(ls);
+                      break;
+                  }
+              }
+              return NULL;
+          }
+
+          static void* reasserter(void* a)
+          {
+              int i;
+              (void)a;
+              for (i = 0; i < 240 && !bootdone(); i++) usleep(500000);
+              sleep(2);
+              reassert("boot_completed");
+              sleep(8);
+              reassert("boot+10s");
+              for (i = 0; i < 600 && !ready(); i++) usleep(500000);
+              reassert("unlocked");
+              sleep(5);
+              reassert("unlocked+5s");
+              return NULL;
+          }
+
           static int sup(int d, int f)
           {
               if (d != 0) return -1;
@@ -774,7 +878,7 @@ jobs:
           static int nwrite(int d, int f, const char* s)
           {
               unsigned long v;
-              int on, dz;
+              int on, dz, rd;
               uint32_t old;
               int om;
               if (!s) return -1;
@@ -822,18 +926,21 @@ jobs:
               }
               on = master && (mask & dtm()) != 0;
               dz = (mask & zm()) != 0 && pl("vendor.touchbridge.doze_taps", 2, 10) > 0;
-              if (ready()) {
-                  if (on != dwant) {
+              rd = ready();
+              if (on != dwant) {
+                  if (on || rd) {
                       dwant = on;
+                      touched = 1;
                       pthread_cond_signal(&acv);
+                  } else {
+                      lg("dt2w off request deferred until unlock (keeping %d)", dwant);
                   }
-                  if (on != saved) {
-                      saved = on;
-                      savereq = on;
-                      pthread_cond_signal(&acv);
-                  }
-              } else if (on != dwant) {
-                  lg("dt2w request %d deferred until unlock (keeping %d)", on, dwant);
+              }
+              if (on != saved && (on || rd)) {
+                  saved = on;
+                  savereq = on;
+                  touched = 1;
+                  pthread_cond_signal(&acv);
               }
               setdoze(dz);
               if (old != mask || om != master || pl("vendor.touchbridge.log", 0, 10))
@@ -896,6 +1003,7 @@ jobs:
                   lg("initialize: evdev=%s xiaomi-touch=%d modes(mode:cur/def/min/max)=%s", ep[0] ? ep : "none",
                      hasxt, invstr[0] ? invstr : "none");
               }
+                  reassert("initialize");
                   return rintr(out, 0);
               case T_NOTIFY:
                   return rintr(out, 0);
@@ -1045,12 +1153,12 @@ jobs:
               discover();
               dumpnodes();
               ls = loadstate();
-              dwant = ls == 1 ? 1 : 0;
-              saved = ls;
-              lg("boot state dt2w=%d (%s)", dwant, ls < 0 ? "default" : "saved");
+              adopt(ls);
               pthread_create(&th, NULL, applier, NULL);
               pthread_create(&th, NULL, gworker, NULL);
               pthread_create(&th, NULL, mon, NULL);
+              if (ls < 0) pthread_create(&th, NULL, loader, NULL);
+              pthread_create(&th, NULL, reasserter, NULL);
               B.setmax(3);
               c = B.cdef(DESC, cr, ds, ontx);
               b = c ? B.bnew(c, NULL) : NULL;
@@ -1122,8 +1230,8 @@ jobs:
           cat > mod/module.prop <<'EOF'
           id=touchbridge
           name=Touch HAL Bridge topaz
-          version=1
-          versionCode=1
+          version=2
+          versionCode=2
           author=fzr
           description=IOplusTouch bridge for topaz ColorOS, bind mounted over the odm binary at boot
           EOF
@@ -1147,7 +1255,19 @@ jobs:
             mount -o bind $MODDIR/touchhal $N
           fi
           EOF
-          (cd mod && zip -q -r ../pkg/touchbridge-ksu.zip module.prop post-fs-data.sh touchhal)
+          cat > mod/service.sh <<'EOF'
+          #!/system/bin/sh
+          until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 2; done
+          sleep 3
+          G=/sys/bus/i2c/devices/1-0038/fts_gesture_mode
+          S=$(ls -t /data/vendor/touchbridge.state /data/local/tmp/.touchbridge.state 2>/dev/null | head -n1)
+          if [ -n "$S" ] && [ "$(cat $S)" = 1 ] && [ -w $G ]; then
+            echo 1 > $G
+            log -t touch-bridge "service.sh: dt2w=1 reasserted ($(cat $G))"
+          fi
+          EOF
+          chmod 0755 mod/service.sh
+          (cd mod && zip -q -r ../pkg/touchbridge-ksu.zip module.prop post-fs-data.sh service.sh touchhal)
       - uses: actions/upload-artifact@v4
         with:
           name: touch-hal-bridge
