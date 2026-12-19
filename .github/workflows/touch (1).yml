@@ -64,7 +64,8 @@ jobs:
           static int ufd = -1;
           static unsigned char seen[1024];
           static unsigned char xts[64];
-          static char c26[16] = "0", c5[16] = "0";
+          static char c26[16] = "0", c5[16] = "0", c183[16] = "0";
+          static char invstr[900];
 
           static void xtinv(char* o, size_t n);
           static void lg(const char* f, ...);
@@ -293,6 +294,7 @@ jobs:
               struct dirent* e;
               lg("touch evdev=%s xiaomi-touch=%d", evpath[0] ? evpath : "none", hasxt);
               xtinv(line, sizeof line);
+              snprintf(invstr, sizeof invstr, "%s", line);
               lg("xiaomi-touch modes (mode:cur/def/min/max): %s", line[0] ? line : "none");
               snprintf(d, sizeof d, "%s/sys/class/touch", root);
               dp = opendir(d);
@@ -608,7 +610,7 @@ jobs:
           {
               if (d != 0) return -1;
               if (f == 1 || f == 2 || f == 21 || f == 39) return 1;
-              if (f == 26 && xts[0]) return 1;
+              if ((f == 26 || f == 183) && xts[0]) return 1;
               if (f == 5 && xts[5]) return 1;
               once(f, "(support probe)");
               return -1;
@@ -626,6 +628,8 @@ jobs:
                            lastx, lasty, lastx, lasty, lastx, lasty, lastx, lasty, lastx, lasty);
               } else if (d == 0 && f == 26) {
                   snprintf(o, n, "%s", c26);
+              } else if (d == 0 && f == 183) {
+                  snprintf(o, n, "%s", c183);
               } else if (d == 0 && f == 5) {
                   snprintf(o, n, "%s", c5);
               } else {
@@ -649,6 +653,15 @@ jobs:
                   if (xts[0]) xtset(0, g ? 1 : 0);
                   pthread_mutex_unlock(&mu);
                   lg("game_switch_enable=%d", g ? 1 : 0);
+                  return (int)strlen(s);
+              }
+              if (d == 0 && f == 183) {
+                  long g = strtol(s, NULL, 10);
+                  pthread_mutex_lock(&mu);
+                  snprintf(c183, sizeof c183, "%d", (int)g);
+                  if (xts[0]) xtset(0, g ? 1 : 0);
+                  pthread_mutex_unlock(&mu);
+                  lg("game_mode=%d", (int)g);
                   return (int)strlen(s);
               }
               if (d == 0 && f == 5) {
@@ -733,6 +746,9 @@ jobs:
                   return B.wrstr(out, h, (int32_t)strlen(h));
               }
               case T_INIT:
+                  lg("initialize: evdev=%s xiaomi-touch=%d modes(mode:cur/def/min/max)=%s", evpath[0] ? evpath : "none",
+                     hasxt, invstr[0] ? invstr : "none");
+                  return rintr(out, 0);
               case T_NOTIFY:
                   return rintr(out, 0);
               case T_SUP:
