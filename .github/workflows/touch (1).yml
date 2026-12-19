@@ -71,7 +71,7 @@ jobs:
           static char c26[16] = "0", c5[16] = "0", c183[16] = "0";
           static char invstr[900];
           static int touched;
-          static const char* SPATH[] = {"/data/vendor/touchbridge.state", "/data/local/tmp/.touchbridge.state", NULL};
+          static const char* SPATH[] = {"/data/system/touchbridge.state", "/data/vendor/touchbridge.state", "/data/local/tmp/.touchbridge.state", NULL};
           static const char GNODE[] = "/sys/bus/i2c/devices/1-0038/fts_gesture_mode";
 
           static void xtinv(char* o, size_t n);
@@ -469,7 +469,7 @@ jobs:
               int i, r = -1;
               for (i = 0; SPATH[i]; i++) {
                   snprintf(p, sizeof p, "%s%s", root, SPATH[i]);
-                  if (stat(p, &st) != 0 || !rdf(p, v, sizeof v)) continue;
+                  if (stat(p, &st) != 0 || !rdf(p, v, sizeof v) || !v[0]) continue;
                   if ((long)st.st_mtime > best) {
                       best = (long)st.st_mtime;
                       r = v[0] == '1' ? 1 : 0;
@@ -796,19 +796,20 @@ jobs:
 
           static void adopt(int ls)
           {
+              int w;
               pthread_mutex_lock(&mu);
               if (!touched) {
                   saved = ls;
-                  if (ls == 1) {
-                      mask |= dtm();
-                      if (dwant != 1) {
-                          dwant = 1;
-                          pthread_cond_signal(&acv);
-                      }
+                  w = ls >= 0 ? ls : (pl("vendor.touchbridge.dt2w_default", 1, 10) ? 1 : 0);
+                  if (w) mask |= dtm();
+                  else mask &= ~dtm();
+                  if (dwant != w) {
+                      dwant = w;
+                      pthread_cond_signal(&acv);
                   }
               }
               pthread_mutex_unlock(&mu);
-              lg("boot state dt2w=%d (%s)", ls == 1, ls < 0 ? "none" : "saved");
+              lg("boot state dt2w=%d (%s)", dwant, ls < 0 ? "default" : "saved");
           }
 
           static void* loader(void* a)
@@ -1088,6 +1089,161 @@ jobs:
               printf("boot=%.1f mono=%.1f deepsleep=%.1f suspends=%s gesture=[%s]\n", bs, ms, bs - ms, s, g);
           }
 
+          static void bm(double* b, double* m)
+          {
+              struct timespec x, y;
+              clock_gettime(CLOCK_BOOTTIME, &x);
+              clock_gettime(CLOCK_MONOTONIC, &y);
+              *b = x.tv_sec + x.tv_nsec / 1e9;
+              *m = y.tv_sec + y.tv_nsec / 1e9;
+          }
+
+          static long ws0[512], ws1[512];
+          static char wsn[512][48];
+
+          static void wssnap(long* ev)
+          {
+              int i;
+              char p[300], v[96];
+              for (i = 0; i < 512; i++) {
+                  ev[i] = -1;
+                  snprintf(p, sizeof p, "%s/sys/class/wakeup/wakeup%d/event_count", root, i);
+                  if (!rdf(p, v, sizeof v)) continue;
+                  ev[i] = atol(v);
+                  if (!wsn[i][0]) {
+                      snprintf(p, sizeof p, "%s/sys/class/wakeup/wakeup%d/name", root, i);
+                      if (rdf(p, v, sizeof v)) snprintf(wsn[i], sizeof wsn[i], "%.47s", v);
+                  }
+              }
+          }
+
+          static void abphase(FILE* o, const char* tag, int v, int secs)
+          {
+              double b0, m0, b1, m1, w, d;
+              int i, k;
+              char p[300];
+              snprintf(p, sizeof p, "%s%s", root, GNODE);
+              wrf(p, v ? "1" : "0");
+              sleep(2);
+              wssnap(ws0);
+              bm(&b0, &m0);
+              sleep((unsigned)secs);
+              bm(&b1, &m1);
+              wssnap(ws1);
+              w = b1 - b0;
+              d = (b1 - m1) - (b0 - m0);
+              fprintf(o, "== %s node=%d wall=%.0fs deepsleep=%.0fs (%.0f%%)\n", tag, v, w, d, w > 0 ? d * 100 / w : 0);
+              for (k = 0; k < 4; k++) {
+                  long best = 0;
+                  int bi = -1;
+                  for (i = 0; i < 512; i++) {
+                      long dd = (ws0[i] >= 0 && ws1[i] >= 0) ? ws1[i] - ws0[i] : 0;
+                      if (dd > best) {
+                          best = dd;
+                          bi = i;
+                      }
+                  }
+                  if (bi < 0) break;
+                  fprintf(o, "   +%ld %s\n", best, wsn[bi]);
+                  ws1[bi] = ws0[bi];
+              }
+              fflush(o);
+          }
+
+          static void ab(int secs)
+          {
+              FILE* o;
+              char p[300], v[96] = "?";
+              int nf, was;
+              if (secs < 10) secs = 40;
+              if (fork() != 0) {
+                  printf("ab started. screen OFF now, wait %ds, then: cat /data/local/tmp/ab.txt\n", 10 + 3 * (secs + 2));
+                  return;
+              }
+              setsid();
+              nf = open("/dev/null", O_RDWR);
+              if (nf >= 0) {
+                  dup2(nf, 0);
+                  dup2(nf, 1);
+                  dup2(nf, 2);
+              }
+              o = fopen("/data/local/tmp/ab.txt", "w");
+              if (!o) exit(1);
+              snprintf(p, sizeof p, "%s%s", root, GNODE);
+              rdf(p, v, sizeof v);
+              was = strstr(v, "On") != NULL;
+              fprintf(o, "start node=[%s]\n", v);
+              fflush(o);
+              sleep(10);
+              abphase(o, "A", 1, secs);
+              abphase(o, "B", 0, secs);
+              abphase(o, "C", 1, secs);
+              wrf(p, was ? "1" : "0");
+              fprintf(o, "done restored=%d\n", was);
+              fclose(o);
+              exit(0);
+          }
+
+          static void kdiag(void)
+          {
+              static char ln[24][240];
+              char b[8192], p[200], s[512], w[64];
+              int n = 0, i, nd = 0, fd;
+              DIR* dp;
+              struct dirent* e;
+              fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+              if (fd >= 0) {
+                  for (;;) {
+                      char* m;
+                      char* nl;
+                      ssize_t r = read(fd, b, sizeof b - 1);
+                      if (r < 0 && errno == EPIPE) continue;
+                      if (r <= 0) break;
+                      b[r] = 0;
+                      m = strchr(b, ';');
+                      if (!m) continue;
+                      m++;
+                      nl = strchr(m, '\n');
+                      if (nl) *nl = 0;
+                      if (hasci(m, "freez") || hasci(m, "refusing") || hasci(m, "state:d") || hasci(m, "pm: ")) {
+                          snprintf(ln[n % 24], sizeof ln[0], "%s", m);
+                          n++;
+                      }
+                  }
+                  close(fd);
+              } else {
+                  printf("kmsg: open failed errno=%d\n", errno);
+              }
+              for (i = n > 24 ? n - 24 : 0; i < n; i++) printf("kmsg: %s\n", ln[i % 24]);
+              snprintf(p, sizeof p, "%s/proc", root);
+              dp = opendir(p);
+              while (dp && (e = readdir(dp)) != NULL && nd < 40) {
+                  DIR* td;
+                  struct dirent* te;
+                  if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
+                  snprintf(p, sizeof p, "%s/proc/%s/task", root, e->d_name);
+                  td = opendir(p);
+                  if (!td) continue;
+                  while ((te = readdir(td)) != NULL && nd < 40) {
+                      char *c1, *c2;
+                      if (te->d_name[0] < '1' || te->d_name[0] > '9') continue;
+                      snprintf(p, sizeof p, "%s/proc/%s/task/%s/stat", root, e->d_name, te->d_name);
+                      if (!rdf(p, s, sizeof s)) continue;
+                      c1 = strchr(s, '(');
+                      c2 = strrchr(s, ')');
+                      if (!c1 || !c2 || c2[1] != ' ' || c2[2] != 'D') continue;
+                      *c2 = 0;
+                      snprintf(p, sizeof p, "%s/proc/%s/task/%s/wchan", root, e->d_name, te->d_name);
+                      w[0] = 0;
+                      rdf(p, w, sizeof w);
+                      printf("Dstate pid=%s tid=%s comm=%s wchan=%s\n", e->d_name, te->d_name, c1 + 1, w);
+                      nd++;
+                  }
+                  closedir(td);
+              }
+              if (dp) closedir(dp);
+          }
+
           static void diag(void)
           {
               static ws_t w[512];
@@ -1098,6 +1254,7 @@ jobs:
               discover();
               dumpnodes();
               dsline();
+              kdiag();
               printf("evdev=%s xiaomi-touch=%d\n", evpath[0] ? evpath : "none", hasxt);
               xtinv(v, sizeof v);
               printf("xiaomi-touch modes (mode:cur/def/min/max): %s\n", v[0] ? v : "none");
@@ -1136,6 +1293,10 @@ jobs:
               bstatus_t st;
               int ls;
               if (r) root = r;
+              if (argc > 1 && !strcmp(argv[1], "--ab")) {
+                  ab(argc > 2 ? atoi(argv[2]) : 40);
+                  return 0;
+              }
               if (argc > 1 && !strcmp(argv[1], "--ds")) {
                   dsline();
                   return 0;
@@ -1174,6 +1335,12 @@ jobs:
               efd = eventfd(0, EFD_CLOEXEC);
               discover();
               dumpnodes();
+              {
+                  char cx[128] = "?", pp[64];
+                  snprintf(pp, sizeof pp, "%s/proc/self/attr/current", root);
+                  rdf(pp, cx, sizeof cx);
+                  lg("start uid=%d gid=%d ctx=%s", (int)getuid(), (int)getgid(), cx);
+              }
               ls = loadstate();
               adopt(ls);
               pthread_create(&th, NULL, applier, NULL);
@@ -1252,8 +1419,8 @@ jobs:
           cat > mod/module.prop <<'EOF'
           id=touchbridge
           name=Touch HAL Bridge topaz
-          version=3
-          versionCode=3
+          version=6
+          versionCode=6
           author=fzr
           description=IOplusTouch bridge for topaz ColorOS, bind mounted over the odm binary at boot
           EOF
@@ -1280,9 +1447,17 @@ jobs:
           cat > mod/service.sh <<'EOF'
           #!/system/bin/sh
           until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 2; done
+          for f in /data/system/touchbridge.state /data/vendor/touchbridge.state /data/local/tmp/.touchbridge.state; do
+            [ -e $f ] || : > $f 2>/dev/null
+            chown system:system $f 2>/dev/null
+            chmod 0666 $f 2>/dev/null
+          done
           sleep 3
           G=/sys/bus/i2c/devices/1-0038/fts_gesture_mode
-          S=$(ls -t /data/vendor/touchbridge.state /data/local/tmp/.touchbridge.state 2>/dev/null | head -n1)
+          S=
+          for f in $(ls -t /data/system/touchbridge.state /data/vendor/touchbridge.state /data/local/tmp/.touchbridge.state 2>/dev/null); do
+            [ -s $f ] && { S=$f; break; }
+          done
           if [ -n "$S" ] && [ "$(cat $S)" = 1 ] && [ -w $G ]; then
             echo 1 > $G
             log -t touch-bridge "service.sh: dt2w=1 reasserted ($(cat $G))"
