@@ -62,7 +62,106 @@ jobs:
           static char evpath[360], evsys[360];
           static int hasxt;
           static int ufd = -1;
-          static unsigned char seen[256];
+          static unsigned char seen[1024];
+          static unsigned char xts[64];
+          static char c26[16] = "0", c5[16] = "0";
+
+          static void xtinv(char* o, size_t n);
+          static void lg(const char* f, ...);
+
+          static const struct { int f; const char* n; } FN[] = {
+              {1, "double_tap_enable"},
+              {2, "coordinate"},
+              {3, "baseline_test"},
+              {4, "calibration"},
+              {5, "oplus_tp_direction"},
+              {6, "oplus_tp_limit_whitelist"},
+              {7, "oplus_tp_limit_enable"},
+              {8, "kernel_grip_handle"},
+              {9, "report_rate_white_list"},
+              {10, "charge_detect"},
+              {11, "wireless_charge_detect"},
+              {12, "headset_detect"},
+              {13, "black_screen_test"},
+              {14, "baseline_result"},
+              {15, "black_screen_result"},
+              {16, "tp_aging_test"},
+              {17, "debug_info/delta"},
+              {18, "debug_info/baseline"},
+              {19, "earsense/hover_selfdata"},
+              {20, "debug_info/health_monitor"},
+              {21, "double_tap_enable_indep"},
+              {22, "oplus_optimized_time"},
+              {23, "kernel_grip_default_para"},
+              {24, "smooth_level"},
+              {25, "sensitive_level"},
+              {661, "force_water_mode"},
+              {179, "diaphragm_touch"},
+              {26, "game_switch_enable"},
+              {27, "ps_status"},
+              {28, "glove_mode_enable"},
+              {29, "report_point_first"},
+              {30, "fd_touch_count"},
+              {31, "fp_enable"},
+              {34, "tpedge_limit_enable"},
+              {35, "tp_switch_dead_zone"},
+              {36, "tp_switch_corner_dead_l_zone"},
+              {37, "tp_switch_corner_dead_p_zone"},
+              {32, "pencil_connected"},
+              {38, "pencil_control"},
+              {170, "pencil_opp"},
+              {39, "gesture_support"},
+              {167, "palm_to_sleep"},
+              {171, "reclining_mode"},
+              {172, "aiunit_game_info"},
+              {173, "game_status"},
+              {180, "waterproof"},
+              {181, "tp_fw_update"},
+              {182, "report_rate"},
+              {183, "game_mode"},
+              {184, "high_frame_enable"},
+              {185, "fingerprint_active"},
+              {160, "debug_level"},
+              {161, "debug_info/main_register"},
+              {162, "debug_info/self_delta"},
+              {163, "debug_info/self_raw"},
+              {164, "debug_info/data_limit"},
+              {165, "debug_info/reserve"},
+              {40, "color_ctrl"},
+              {41, "temperature"},
+              {42, "voltage"},
+              {43, "cover_color"},
+              {44, "ave_aging_vol"},
+              {80, "audio_mainboard"},
+              {81, "distribution"},
+              {83, "lcd"},
+              {84, "mainboard"},
+              {85, "tp"},
+              {120, "hall_data"},
+              {121, "hall_data_calib"},
+              {122, "tri_state"},
+              {166, "pencil_healthinfo"},
+              {200, "kpdmcu_fw_check"},
+              {201, "kpdmcu_fw_update"},
+              {202, "kbd_touch_status"},
+              {178, "tcm_hbp0"},
+              {0, NULL}
+          };
+
+          static const char* fname(int f)
+          {
+              int i;
+              for (i = 0; FN[i].n; i++)
+                  if (FN[i].f == f) return FN[i].n;
+              return "unknown";
+          }
+
+          static void once(int f, const char* what)
+          {
+              if (f < 0 || f > 1023 || seen[f]) return;
+              seen[f] = 1;
+              lg("unmapped node flag %d (%s) %s", f, fname(f), what);
+          }
 
           static void lg(const char* f, ...)
           {
@@ -193,6 +292,8 @@ jobs:
               DIR* dp;
               struct dirent* e;
               lg("touch evdev=%s xiaomi-touch=%d", evpath[0] ? evpath : "none", hasxt);
+              xtinv(line, sizeof line);
+              lg("xiaomi-touch modes (mode:cur/def/min/max): %s", line[0] ? line : "none");
               snprintf(d, sizeof d, "%s/sys/class/touch", root);
               dp = opendir(d);
               if (dp) {
@@ -230,20 +331,41 @@ jobs:
               return r == (ssize_t)sizeof e ? 0 : -1;
           }
 
-          static int xtset(int mode, int v)
+          static int xtio(int cmd, int mode, int val, int* out)
           {
-              static int buf[512];
+              int buf[512];
               char p[200];
               int fd, r;
               snprintf(p, sizeof p, "%s/dev/xiaomi-touch", root);
               fd = open(p, O_RDWR | O_CLOEXEC);
               if (fd < 0) return -1;
               memset(buf, 0, sizeof buf);
-              buf[0] = mode;
-              buf[1] = v;
-              r = ioctl(fd, 0x5400, buf);
+              buf[0] = 0;
+              buf[1] = mode;
+              buf[2] = val;
+              r = ioctl(fd, 0x5400 + cmd, buf);
               close(fd);
+              if (out) *out = buf[0];
               return r;
+          }
+
+          static int xtset(int mode, int v) { return xtio(0, mode, v, NULL); }
+
+          static void xtinv(char* o, size_t n)
+          {
+              int m, c, d, lo, hi;
+              size_t l = 0;
+              o[0] = 0;
+              if (!hasxt) return;
+              for (m = 0; m < 64 && l + 40 < n; m++) {
+                  if (xtio(1, m, 0, &c) < 0) continue;
+                  if (xtio(2, m, 0, &d) < 0) d = 0;
+                  if (xtio(3, m, 0, &lo) < 0) lo = 0;
+                  if (xtio(4, m, 0, &hi) < 0) hi = 0;
+                  if (!c && !d && !lo && !hi) continue;
+                  xts[m] = 1;
+                  l += (size_t)snprintf(o + l, n - l, "%d:%d/%d/%d/%d ", m, c, d, lo, hi);
+              }
           }
 
           static int nodeset(int on)
@@ -265,7 +387,7 @@ jobs:
               if (on == applied) return;
               if (!evpath[0]) discover();
               if (pl("vendor.touchbridge.syn", 1, 10)) rs = synset(on ? 5 : 4);
-              if (hasxt && pl("vendor.touchbridge.xt", 1, 10)) rx = xtset(14, on);
+              if (hasxt && xts[14] && pl("vendor.touchbridge.xt", 1, 10)) rx = xtset(14, on);
               rn = nodeset(on);
               applied = on;
               lg("dt2w=%d syn=%d xt=%d nodes=%d", on, rs, rx, rn);
@@ -484,13 +606,12 @@ jobs:
 
           static int sup(int d, int f)
           {
-              if (d != 0) return -2;
+              if (d != 0) return -1;
               if (f == 1 || f == 2 || f == 21 || f == 39) return 1;
-              if (!seen[f & 255]) {
-                  seen[f & 255] = 1;
-                  lg("unmapped node flag %d (support probe)", f);
-              }
-              return -2;
+              if (f == 26 && xts[0]) return 1;
+              if (f == 5 && xts[5]) return 1;
+              once(f, "(support probe)");
+              return -1;
           }
 
           static void nread(int d, int f, char* o, size_t n)
@@ -503,12 +624,13 @@ jobs:
               } else if (d == 0 && f == 2) {
                   snprintf(o, n, "1,%d:%d,%d:%d,%d:%d,%d:%d,%d:%d,%d:%d,%d:%d,0", lastx, lasty, lastx, lasty,
                            lastx, lasty, lastx, lasty, lastx, lasty, lastx, lasty, lastx, lasty);
+              } else if (d == 0 && f == 26) {
+                  snprintf(o, n, "%s", c26);
+              } else if (d == 0 && f == 5) {
+                  snprintf(o, n, "%s", c5);
               } else {
                   snprintf(o, n, "0");
-                  if (!seen[f & 255]) {
-                      seen[f & 255] = 1;
-                      lg("unmapped node flag %d (read)", f);
-                  }
+                  once(f, "(read)");
               }
               pthread_mutex_unlock(&mu);
           }
@@ -520,11 +642,27 @@ jobs:
               uint32_t old;
               int om;
               if (!s) return -1;
+              if (d == 0 && f == 26) {
+                  long g = strtol(s, NULL, 10);
+                  pthread_mutex_lock(&mu);
+                  snprintf(c26, sizeof c26, "%d", g ? 1 : 0);
+                  if (xts[0]) xtset(0, g ? 1 : 0);
+                  pthread_mutex_unlock(&mu);
+                  lg("game_switch_enable=%d", g ? 1 : 0);
+                  return (int)strlen(s);
+              }
+              if (d == 0 && f == 5) {
+                  long g = strtol(s, NULL, 10);
+                  int m = g == 1 ? 1 : g == 2 ? 3 : 0;
+                  pthread_mutex_lock(&mu);
+                  snprintf(c5, sizeof c5, "%d", (int)g);
+                  if (xts[5]) xtset(5, m);
+                  pthread_mutex_unlock(&mu);
+                  lg("oplus_tp_direction=%d -> orientation %d", (int)g, m);
+                  return (int)strlen(s);
+              }
               if (d != 0 || (f != 1 && f != 21)) {
-                  if (!seen[f & 255]) {
-                      seen[f & 255] = 1;
-                      lg("unmapped node flag %d (write)", f);
-                  }
+                  once(f, "(write)");
                   return (int)strlen(s);
               }
               v = strtoul(s, NULL, f == 21 ? 16 : 10);
@@ -671,6 +809,8 @@ jobs:
               discover();
               dumpnodes();
               printf("evdev=%s xiaomi-touch=%d\n", evpath[0] ? evpath : "none", hasxt);
+              xtinv(v, sizeof v);
+              printf("xiaomi-touch modes (mode:cur/def/min/max): %s\n", v[0] ? v : "none");
               for (i = 0; ss[i]; i++) {
                   snprintf(p, sizeof p, "%s/sys/power/suspend_stats/%s", root, ss[i]);
                   if (rdf(p, v, sizeof v)) printf("suspend_stats.%s=%s\n", ss[i], v);
