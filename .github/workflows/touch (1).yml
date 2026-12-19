@@ -1061,6 +1061,7 @@ jobs:
               const ws_t* x = a;
               const ws_t* y = b;
               if (x->pst != y->pst) return x->pst < y->pst ? 1 : -1;
+              if (x->act != y->act) return x->act < y->act ? 1 : -1;
               return x->tot < y->tot ? 1 : (x->tot > y->tot ? -1 : 0);
           }
 
@@ -1069,6 +1070,22 @@ jobs:
               char p[800], v[64];
               snprintf(p, sizeof p, "%s/%s", d, n);
               return rdf(p, v, sizeof v) ? atoll(v) : -1;
+          }
+
+          static void dsline(void)
+          {
+              struct timespec b, m;
+              char p[300], s[32] = "?", g[64] = "?";
+              double bs, ms;
+              clock_gettime(CLOCK_BOOTTIME, &b);
+              clock_gettime(CLOCK_MONOTONIC, &m);
+              bs = b.tv_sec + b.tv_nsec / 1e9;
+              ms = m.tv_sec + m.tv_nsec / 1e9;
+              snprintf(p, sizeof p, "%s/sys/power/suspend_stats/success", root);
+              rdf(p, s, sizeof s);
+              snprintf(p, sizeof p, "%s%s", root, GNODE);
+              rdf(p, g, sizeof g);
+              printf("boot=%.1f mono=%.1f deepsleep=%.1f suspends=%s gesture=[%s]\n", bs, ms, bs - ms, s, g);
           }
 
           static void diag(void)
@@ -1080,6 +1097,7 @@ jobs:
                                          "failed_freeze", "last_failed_dev", "last_failed_errno", NULL};
               discover();
               dumpnodes();
+              dsline();
               printf("evdev=%s xiaomi-touch=%d\n", evpath[0] ? evpath : "none", hasxt);
               xtinv(v, sizeof v);
               printf("xiaomi-touch modes (mode:cur/def/min/max): %s\n", v[0] ? v : "none");
@@ -1118,6 +1136,10 @@ jobs:
               bstatus_t st;
               int ls;
               if (r) root = r;
+              if (argc > 1 && !strcmp(argv[1], "--ds")) {
+                  dsline();
+                  return 0;
+              }
               if (argc > 1 && !strcmp(argv[1], "--diag")) {
                   diag();
                   return 0;
@@ -1230,8 +1252,8 @@ jobs:
           cat > mod/module.prop <<'EOF'
           id=touchbridge
           name=Touch HAL Bridge topaz
-          version=2
-          versionCode=2
+          version=3
+          versionCode=3
           author=fzr
           description=IOplusTouch bridge for topaz ColorOS, bind mounted over the odm binary at boot
           EOF
