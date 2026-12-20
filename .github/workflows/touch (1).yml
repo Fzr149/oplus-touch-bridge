@@ -801,6 +801,7 @@ jobs:
               if (!touched) {
                   saved = ls;
                   w = ls >= 0 ? ls : (pl("vendor.touchbridge.dt2w_default", 1, 10) ? 1 : 0);
+              if (pl("persist.vendor.touchbridge.hwonly", 1, 10)) w = 1;
                   if (w) mask |= dtm();
                   else mask &= ~dtm();
                   if (dwant != w) {
@@ -927,6 +928,7 @@ jobs:
               }
               on = master && (mask & dtm()) != 0;
               dz = (mask & zm()) != 0 && pl("vendor.touchbridge.doze_taps", 2, 10) > 0;
+              if (pl("persist.vendor.touchbridge.hwonly", 1, 10)) on = 1;
               rd = ready();
               if (on != dwant) {
                   if (on || rd) {
@@ -1419,8 +1421,8 @@ jobs:
           cat > mod/module.prop <<'EOF'
           id=touchbridge
           name=Touch HAL Bridge topaz
-          version=6
-          versionCode=6
+          version=7
+          versionCode=7
           author=fzr
           description=IOplusTouch bridge for topaz ColorOS, bind mounted over the odm binary at boot
           EOF
