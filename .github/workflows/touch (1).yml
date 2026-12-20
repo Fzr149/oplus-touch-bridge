@@ -801,7 +801,7 @@ jobs:
               if (!touched) {
                   saved = ls;
                   w = ls >= 0 ? ls : (pl("vendor.touchbridge.dt2w_default", 1, 10) ? 1 : 0);
-              if (pl("persist.vendor.touchbridge.hwonly", 1, 10)) w = 1;
+              if (pl("persist.vendor.touchbridge.hwonly", 0, 10)) w = 1;
                   if (w) mask |= dtm();
                   else mask &= ~dtm();
                   if (dwant != w) {
@@ -928,7 +928,7 @@ jobs:
               }
               on = master && (mask & dtm()) != 0;
               dz = (mask & zm()) != 0 && pl("vendor.touchbridge.doze_taps", 2, 10) > 0;
-              if (pl("persist.vendor.touchbridge.hwonly", 1, 10)) on = 1;
+              if (pl("persist.vendor.touchbridge.hwonly", 0, 10)) on = 1;
               rd = ready();
               if (on != dwant) {
                   if (on || rd) {
@@ -1119,13 +1119,15 @@ jobs:
               }
           }
 
-          static void abphase(FILE* o, const char* tag, int v, int secs)
+          static void abphase(FILE* o, const char* tag, int f, int s, int n, int secs)
           {
               double b0, m0, b1, m1, w, d;
               int i, k;
               char p[300];
               snprintf(p, sizeof p, "%s%s", root, GNODE);
-              wrf(p, v ? "1" : "0");
+              wrf(p, f ? "1" : "0");
+              synset(s ? 5 : 4);
+              nodeset(n);
               sleep(2);
               wssnap(ws0);
               bm(&b0, &m0);
@@ -1134,8 +1136,9 @@ jobs:
               wssnap(ws1);
               w = b1 - b0;
               d = (b1 - m1) - (b0 - m0);
-              fprintf(o, "== %s node=%d wall=%.0fs deepsleep=%.0fs (%.0f%%)\n", tag, v, w, d, w > 0 ? d * 100 / w : 0);
-              for (k = 0; k < 4; k++) {
+              fprintf(o, "== %s fts=%d syn=%d node=%d wall=%.0fs deepsleep=%.0fs (%.0f%%)\n", tag, f, s, n, w, d,
+                      w > 0 ? d * 100 / w : 0);
+              for (k = 0; k < 3; k++) {
                   long best = 0;
                   int bi = -1;
                   for (i = 0; i < 512; i++) {
@@ -1157,9 +1160,9 @@ jobs:
               FILE* o;
               char p[300], v[96] = "?";
               int nf, was;
-              if (secs < 10) secs = 40;
+              if (secs < 10) secs = 20;
               if (fork() != 0) {
-                  printf("ab started. screen OFF now, wait %ds, then: cat /data/local/tmp/ab.txt\n", 10 + 3 * (secs + 2));
+                  printf("ab started. screen OFF now, wait %ds, then: cat /data/local/tmp/ab.txt\n", 10 + 4 * (secs + 2) + 5);
                   return;
               }
               setsid();
@@ -1171,16 +1174,20 @@ jobs:
               }
               o = fopen("/data/local/tmp/ab.txt", "w");
               if (!o) exit(1);
+              discover();
               snprintf(p, sizeof p, "%s%s", root, GNODE);
               rdf(p, v, sizeof v);
               was = strstr(v, "On") != NULL;
               fprintf(o, "start node=[%s]\n", v);
               fflush(o);
               sleep(10);
-              abphase(o, "A", 1, secs);
-              abphase(o, "B", 0, secs);
-              abphase(o, "C", 1, secs);
+              abphase(o, "P0 all-off", 0, 0, 0, secs);
+              abphase(o, "P1 fts", 1, 0, 0, secs);
+              abphase(o, "P2 fts+syn", 1, 1, 0, secs);
+              abphase(o, "P3 fts+syn+node", 1, 1, 1, secs);
               wrf(p, was ? "1" : "0");
+              synset(was ? 5 : 4);
+              nodeset(was);
               fprintf(o, "done restored=%d\n", was);
               fclose(o);
               exit(0);
@@ -1421,8 +1428,8 @@ jobs:
           cat > mod/module.prop <<'EOF'
           id=touchbridge
           name=Touch HAL Bridge topaz
-          version=7
-          versionCode=7
+          version=9
+          versionCode=9
           author=fzr
           description=IOplusTouch bridge for topaz ColorOS, bind mounted over the odm binary at boot
           EOF
