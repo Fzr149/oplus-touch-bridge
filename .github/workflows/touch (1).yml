@@ -1089,6 +1089,14 @@ jobs:
               snprintf(p, sizeof p, "%s%s", root, GNODE);
               rdf(p, g, sizeof g);
               printf("boot=%.1f mono=%.1f deepsleep=%.1f suspends=%s gesture=[%s]\n", bs, ms, bs - ms, s, g);
+              {
+                  char r[200] = "last off: none (lock >30s, unlock, run again)";
+                  char sc[96] = "-";
+                  __system_property_get("debug.tracing.screen_state", sc);
+                  snprintf(p, sizeof p, "%s/data/local/tmp/tb_ds.txt", root);
+                  rdf(p, r, sizeof r);
+                  printf("%s\nscreen_state=%s\n", r, sc);
+              }
           }
 
           static void bm(double* b, double* m)
@@ -1291,6 +1299,93 @@ jobs:
                          w[i].tot, w[i].cnt, w[i].name);
           }
 
+          #ifndef CMD_PATH
+          #define CMD_PATH "/system/bin/cmd"
+          #endif
+
+          static int sui(const char* op, const char* st)
+          {
+              int s = 0;
+              pid_t p = fork();
+              if (p == 0) {
+                  int n = open("/dev/null", O_RDWR);
+                  if (n >= 0) {
+                      dup2(n, 0);
+                      dup2(n, 1);
+                      dup2(n, 2);
+                  }
+                  execl(CMD_PATH, "cmd", "sensorservice", op, "com.android.systemui", st, (char*)NULL);
+                  _exit(127);
+              }
+              if (p < 0 || waitpid(p, &s, 0) != p) return -1;
+              return WIFEXITED(s) ? WEXITSTATUS(s) : -1;
+          }
+
+          static int scron(void)
+          {
+              char v[96], p[200];
+              int s = 0;
+              if (__system_property_get("debug.tracing.screen_state", v) > 0) s = atoi(v);
+              if (s == 1 || s == 3 || s == 4) return 0;
+              snprintf(p, sizeof p, "%s/sys/class/backlight/panel0-backlight/brightness", root);
+              if (rdf(p, v, sizeof v) && v[0] == '0' && !v[1]) return 0;
+              return 1;
+          }
+
+          static void report(double w, double d, int kicks, int rc)
+          {
+              char p[200], s[200];
+              int fd, n;
+              n = snprintf(s, sizeof s, "last off=%.0fs deepsleep=%.0fs (%.0f%%) kicks=%d cmd_rc=%d\n", w, d,
+                           w > 0 ? d * 100 / w : 0, kicks, rc);
+              lg("%s", s);
+              snprintf(p, sizeof p, "%s/data/local/tmp/tb_ds.txt", root);
+              fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+              if (fd < 0) return;
+              if (write(fd, s, (size_t)n) != n) lg("ds report write failed");
+              close(fd);
+          }
+
+          /* dt2w on + screen off: cut SystemUI sensor access (10 Hz proximity blocks suspend).
+             Re-applied because listeners registered after "idle" are not disabled by sensorservice.
+             sleep() is monotonic, so this never wakes a suspended device. */
+          static void* sleeper(void* a)
+          {
+              double b0 = 0, m0 = 0, b1, m1;
+              int off = 0, t = 0, kicks = 0, rc = 0, dt;
+              (void)a;
+              while (!bootdone()) sleep(2);
+              sui("reset-uid-state", NULL);
+              for (;;) {
+                  sleep(1);
+                  pthread_mutex_lock(&mu);
+                  dt = dwant;
+                  pthread_mutex_unlock(&mu);
+                  if (dt == 1 && !scron()) {
+                      if (!off) {
+                          off = 1;
+                          t = 0;
+                          kicks = 0;
+                          rc = 0;
+                          bm(&b0, &m0);
+                      }
+                      t++;
+                      if (t == 3 || (t >= 8 && (t - 8) % 15 == 0)) {
+                          sui("reset-uid-state", NULL);
+                          rc = sui("set-uid-state", "idle");
+                          kicks++;
+                          lg("systemui sensors idle rc=%d", rc);
+                      }
+                  } else if (off) {
+                      off = 0;
+                      sui("reset-uid-state", NULL);
+                      bm(&b1, &m1);
+                      if (b1 - b0 >= 30) report(b1 - b0, (b1 - m1) - (b0 - m0), kicks, rc);
+                  }
+              }
+              return NULL;
+          }
+
           int main(int argc, char** argv)
           {
               const char* lib = getenv("TB_BINDER");
@@ -1357,6 +1452,7 @@ jobs:
               pthread_create(&th, NULL, mon, NULL);
               if (ls < 0) pthread_create(&th, NULL, loader, NULL);
               pthread_create(&th, NULL, reasserter, NULL);
+              pthread_create(&th, NULL, sleeper, NULL);
               B.setmax(3);
               c = B.cdef(DESC, cr, ds, ontx);
               b = c ? B.bnew(c, NULL) : NULL;
@@ -1378,7 +1474,7 @@ jobs:
           NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}}"
           BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           INC=""
-          for h in stdio.h stdlib.h string.h unistd.h fcntl.h errno.h dirent.h pthread.h poll.h stdint.h stdbool.h ctype.h time.h signal.h stdarg.h dlfcn.h sys/ioctl.h sys/stat.h sys/types.h sys/eventfd.h linux/input.h linux/uinput.h android/log.h sys/system_properties.h; do
+          for h in stdio.h stdlib.h string.h unistd.h fcntl.h errno.h dirent.h pthread.h poll.h stdint.h stdbool.h ctype.h time.h signal.h stdarg.h dlfcn.h sys/ioctl.h sys/stat.h sys/types.h sys/eventfd.h sys/wait.h linux/input.h linux/uinput.h android/log.h sys/system_properties.h; do
             INC="$INC -include $h"
           done
           "$BIN/aarch64-linux-android29-clang" -std=gnu17 -O2 -fPIE -pie -Wall -Wno-deprecated-declarations $INC src/touch.c -o out/vendor.oplus.hardware.touch-V2-service -ldl -llog
@@ -1428,8 +1524,8 @@ jobs:
           cat > mod/module.prop <<'EOF'
           id=touchbridge
           name=Touch HAL Bridge topaz
-          version=9
-          versionCode=9
+          version=10
+          versionCode=10
           author=fzr
           description=IOplusTouch bridge for topaz ColorOS, bind mounted over the odm binary at boot
           EOF
