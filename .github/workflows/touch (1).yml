@@ -1090,7 +1090,7 @@ jobs:
               rdf(p, g, sizeof g);
               printf("boot=%.1f mono=%.1f deepsleep=%.1f suspends=%s gesture=[%s]\n", bs, ms, bs - ms, s, g);
               {
-                  char r[200] = "last off: none (lock >30s, unlock, run again)";
+                  static char r[4096] = "v11 last off: none (lock >30s, unlock, run again)";
                   char sc[96] = "-";
                   __system_property_get("debug.tracing.screen_state", sc);
                   snprintf(p, sizeof p, "%s/data/local/tmp/tb_ds.txt", root);
@@ -1299,28 +1299,6 @@ jobs:
                          w[i].tot, w[i].cnt, w[i].name);
           }
 
-          #ifndef CMD_PATH
-          #define CMD_PATH "/system/bin/cmd"
-          #endif
-
-          static int sui(const char* op, const char* st)
-          {
-              int s = 0;
-              pid_t p = fork();
-              if (p == 0) {
-                  int n = open("/dev/null", O_RDWR);
-                  if (n >= 0) {
-                      dup2(n, 0);
-                      dup2(n, 1);
-                      dup2(n, 2);
-                  }
-                  execl(CMD_PATH, "cmd", "sensorservice", op, "com.android.systemui", st, (char*)NULL);
-                  _exit(127);
-              }
-              if (p < 0 || waitpid(p, &s, 0) != p) return -1;
-              return WIFEXITED(s) ? WEXITSTATUS(s) : -1;
-          }
-
           static int scron(void)
           {
               char v[96], p[200];
@@ -1332,13 +1310,107 @@ jobs:
               return 1;
           }
 
-          static void report(double w, double d, int kicks, int rc)
+          #ifndef DUMPSYS_PATH
+          #define DUMPSYS_PATH "/system/bin/dumpsys"
+          #endif
+
+          /* dumpsys sensorservice restrict <allow> | enable */
+          static int sop(const char* a, const char* b)
           {
-              char p[200], s[200];
-              int fd, n;
-              n = snprintf(s, sizeof s, "last off=%.0fs deepsleep=%.0fs (%.0f%%) kicks=%d cmd_rc=%d\n", w, d,
-                           w > 0 ? d * 100 / w : 0, kicks, rc);
-              lg("%s", s);
+              int s = 0;
+              pid_t p = fork();
+              if (p == 0) {
+                  int n = open("/dev/null", O_RDWR);
+                  if (n >= 0) {
+                      dup2(n, 0);
+                      dup2(n, 1);
+                      dup2(n, 2);
+                  }
+                  execl(DUMPSYS_PATH, "dumpsys", "sensorservice", a, b, (char*)NULL);
+                  _exit(127);
+              }
+              if (p < 0 || waitpid(p, &s, 0) != p) return -1;
+              return WIFEXITED(s) ? WEXITSTATUS(s) : -1;
+          }
+
+          /* 0 = safe, 1 = proximity wakelock held (call/VoIP), 2 = unknown */
+          static int incall(void)
+          {
+              FILE* f = popen(DUMPSYS_PATH " power 2>/dev/null", "r");
+              char l[512];
+              int in = 0, seen_sec = 0, held = 0;
+              if (!f) return 2;
+              while (fgets(l, sizeof l, f)) {
+                  if (!strncmp(l, "Wake Locks:", 11)) in = seen_sec = 1;
+                  else if (l[0] == '\n') in = 0;
+                  else if (in && strstr(l, "PROXIMITY_SCREEN_OFF_WAKE_LOCK")) held = 1;
+              }
+              pclose(f);
+              return !seen_sec ? 2 : held;
+          }
+
+          /* mode, running sensors, and who holds proximity */
+          static void snap(char* o, size_t n)
+          {
+              FILE* f = popen(DUMPSYS_PATH " sensorservice 2>/dev/null", "r");
+              char l[512], h[512] = "";
+              int act = 0;
+              size_t len = 0;
+              o[0] = 0;
+              if (!f) return;
+              while (fgets(l, sizeof l, f)) {
+                  const char* add = NULL;
+                  if (!strncmp(l, "Active sensors:", 15)) {
+                      act = 1;
+                      continue;
+                  }
+                  if (!strncmp(l, "Socket Buffer", 13)) act = 0;
+                  if (act || !strncmp(l, "Mode :", 6)) {
+                      add = l;
+                  } else if (strstr(l, "WakeLockRefCount")) {
+                      char* c = strstr(l, "| cache size");
+                      if (c) strcpy(c, "\n");
+                      snprintf(h, sizeof h, "%s", l);
+                  } else if (h[0] && strstr(l, "| status:") && hasci(l, "prox")) {
+                      add = h;
+                  }
+                  if (add && len + strlen(add) + 1 < n) len += (size_t)snprintf(o + len, n - len, "%s", add);
+                  if (add == h) h[0] = 0;
+              }
+              pclose(f);
+          }
+
+          static long suspends(void)
+          {
+              char p[200], v[32];
+              snprintf(p, sizeof p, "%s/sys/power/suspend_stats/success", root);
+              return rdf(p, v, sizeof v) ? atol(v) : 0;
+          }
+
+          static void report(double w, double d, long sus, int res, int call, int rc, const char* a, const char* b)
+          {
+              static char s[4096];
+              char p[200];
+              int fd, i, k, n;
+              n = snprintf(s, sizeof s, "v11 off=%.0fs deepsleep=%.0fs (%.0f%%) suspends=+%ld restrict=%d call=%d rc=%d\nwake:",
+                           w, d, w > 0 ? d * 100 / w : 0, sus, res, call, rc);
+              for (k = 0; k < 4; k++) {
+                  long best = 0;
+                  int bi = -1;
+                  for (i = 0; i < 512; i++) {
+                      long dd = (ws0[i] >= 0 && ws1[i] >= 0) ? ws1[i] - ws0[i] : 0;
+                      if (dd > best) {
+                          best = dd;
+                          bi = i;
+                      }
+                  }
+                  if (bi < 0) break;
+                  n += snprintf(s + n, sizeof s - (size_t)n, " +%ld %s |", best, wsn[bi]);
+                  ws1[bi] = ws0[bi];
+              }
+              n += snprintf(s + n, sizeof s - (size_t)n, "\n[before]\n%s[after]\n%s", a, b[0] ? b : "(no sample: asleep)\n");
+              if (n >= (int)sizeof s) n = (int)sizeof s - 1;
+              lg("off=%.0f deepsleep=%.0f restrict=%d", w, d, res);
               snprintf(p, sizeof p, "%s/data/local/tmp/tb_ds.txt", root);
               fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
               if (fd < 0) return;
@@ -1346,41 +1418,55 @@ jobs:
               close(fd);
           }
 
-          /* dt2w on + screen off: cut SystemUI sensor access (10 Hz proximity blocks suspend).
-             Re-applied because listeners registered after "idle" are not disabled by sensorservice.
-             sleep() is monotonic, so this never wakes a suspended device. */
+          /* dt2w on + screen off: put sensorservice in restricted mode so every sensor is stopped
+             at HAL level (10 Hz proximity blocks suspend). Screen on: restore.
+             Skipped while a proximity wakelock is held (calls). system_server ("com.android.server")
+             may still register new listeners. usleep() is monotonic: never wakes a suspended device. */
           static void* sleeper(void* a)
           {
+              static char sa[1600], sb[1600];
               double b0 = 0, m0 = 0, b1, m1;
-              int off = 0, t = 0, kicks = 0, rc = 0, dt;
+              long s0 = 0;
+              int off = 0, res = 0, call = 0, rc = 0, t = 0, tr = 0, dt;
               (void)a;
               while (!bootdone()) sleep(2);
-              sui("reset-uid-state", NULL);
+              sop("enable", NULL);
               for (;;) {
-                  sleep(1);
+                  usleep(250000);
                   pthread_mutex_lock(&mu);
                   dt = dwant;
                   pthread_mutex_unlock(&mu);
                   if (dt == 1 && !scron()) {
                       if (!off) {
                           off = 1;
-                          t = 0;
-                          kicks = 0;
-                          rc = 0;
+                          res = call = rc = t = tr = 0;
+                          sa[0] = sb[0] = 0;
                           bm(&b0, &m0);
+                          s0 = suspends();
+                          wssnap(ws0);
                       }
                       t++;
-                      if (t == 3 || (t >= 8 && (t - 8) % 15 == 0)) {
-                          sui("reset-uid-state", NULL);
-                          rc = sui("set-uid-state", "idle");
-                          kicks++;
-                          lg("systemui sensors idle rc=%d", rc);
+                      if (!res && t >= 12 && (t - 12) % 8 == 0) {
+                          call = incall();
+                          if (!call) {
+                              snap(sa, sizeof sa);
+                              rc = sop("restrict", "com.android.server");
+                              res = 1;
+                              tr = t;
+                              lg("sensors restricted rc=%d", rc);
+                          }
+                      } else if (res && t == tr + 32) {
+                          snap(sb, sizeof sb);
                       }
                   } else if (off) {
                       off = 0;
-                      sui("reset-uid-state", NULL);
+                      if (res) sop("enable", NULL);
                       bm(&b1, &m1);
-                      if (b1 - b0 >= 30) report(b1 - b0, (b1 - m1) - (b0 - m0), kicks, rc);
+                      if (b1 - b0 >= 30) {
+                          wssnap(ws1);
+                          report(b1 - b0, (b1 - m1) - (b0 - m0), suspends() - s0, res, call, rc, sa, sb);
+                      }
+                      res = 0;
                   }
               }
               return NULL;
@@ -1524,8 +1610,8 @@ jobs:
           cat > mod/module.prop <<'EOF'
           id=touchbridge
           name=Touch HAL Bridge topaz
-          version=10
-          versionCode=10
+          version=11
+          versionCode=11
           author=fzr
           description=IOplusTouch bridge for topaz ColorOS, bind mounted over the odm binary at boot
           EOF
