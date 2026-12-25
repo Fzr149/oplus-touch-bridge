@@ -22,6 +22,7 @@ jobs:
           #include <stdlib.h>
           #include <string.h>
           #include <sys/eventfd.h>
+          #include <sys/inotify.h>
           #include <sys/ioctl.h>
           #include <sys/stat.h>
           #include <sys/system_properties.h>
@@ -46,9 +47,12 @@ jobs:
 
           #define LUX_HBM 30.0f
           #define LUX_LBM 10.0f
-          #define SETTLE_MS 700
+          #define SETTLE_MS 1000
           #define CHECK_MS 2500
-          #define RESTORE_MS 350
+          #define WAKE_MS 800
+          #define TOUCH_MS 2000
+          #define AOD_CAPS 15
+          #define RAMP_FLOOR 40
           #define MAX_VALUES 1024
           #define SENSOR_LIGHT 5
           #define PAYLOAD_SCALAR 4
@@ -111,9 +115,7 @@ jobs:
 
           static _Atomic int screen = 0;
           static _Atomic int aod_level = 1;
-          static _Atomic int fixed_level = 0;
-          static int aod_caps = 15;
-          static int dbv_hbm, dbv_lbm, dbv_inverted;
+          static int dbv_hbm = 245, dbv_lbm = 20;
           static char panel[96];
           static int wake_fd = -1;
           static int als_on;
@@ -164,7 +166,7 @@ jobs:
           }
 
           static int write_node(const char *path, const char *text) {
-              int fd = open(path, O_WRONLY | O_CLOEXEC);
+              int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
               if (fd < 0) return -1;
               ssize_t n = write(fd, text, strlen(text));
               close(fd);
@@ -183,39 +185,53 @@ jobs:
               return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
           }
 
-          static int dt_u32(const char *dir, const char *prop, int *value) {
-              char path[600];
-              unsigned char b[4];
+          static void dt_value(const char *dir, const char *prop, int inverted, int *value) {
+              char path[600], hex[128] = "";
+              unsigned char d[512];
               snprintf(path, sizeof(path), "%s/%s", dir, prop);
               int fd = open(path, O_RDONLY | O_CLOEXEC);
-              if (fd < 0) return -1;
-              ssize_t n = read(fd, b, 4);
+              if (fd < 0) return;
+              int n = (int)read(fd, d, sizeof(d));
               close(fd);
-              if (n != 4) return -1;
-              uint32_t v = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
-              if (v == 0 || v > 16383) return -1;
-              *value = (int)v;
-              return 0;
+              for (int i = 0; i < n && i < 40; i++) snprintf(hex + i * 3, 4, "%02X ", d[i]);
+              say("%s: %s", prop + 12, hex);
+              for (int i = 0; i + 7 <= n;) {
+                  int len = (d[i + 5] << 8) | d[i + 6];
+                  if (i + 7 + len > n) break;
+                  const unsigned char *p = d + i + 7;
+                  if (len >= 2 && p[0] == 0x51) {
+                      int v = len == 2 ? p[1] : inverted ? (p[1] << 8) | p[2] : (p[2] << 8) | p[1];
+                      if (v > 0 && v <= 16383) *value = v;
+                  }
+                  i += 7 + len;
+              }
           }
 
-          static int dt_scan(const char *dir, int depth, const char *key) {
+          static int dt_scan(const char *dir, int depth, const char *key, int inside, int inverted) {
               const char *base = strrchr(dir, '/');
-              if (base && strstr(base + 1, key) && !dt_u32(dir, "mi,doze-hbm-dbv-level", &dbv_hbm)) {
-                  char path[600];
-                  dt_u32(dir, "mi,doze-lbm-dbv-level", &dbv_lbm);
+              char path[600];
+              if (!inside && base && strstr(base + 1, key)) {
+                  inside = 1;
                   snprintf(path, sizeof(path), "%s/qcom,mdss-dsi-bl-inverted-dbv", dir);
-                  dbv_inverted = access(path, F_OK) == 0;
-                  return 1;
+                  inverted = access(path, F_OK) == 0;
+              }
+              if (inside) {
+                  snprintf(path, sizeof(path), "%s/mi,mdss-dsi-doze-hbm-command", dir);
+                  if (!access(path, F_OK)) {
+                      dt_value(dir, "mi,mdss-dsi-doze-hbm-command", inverted, &dbv_hbm);
+                      dt_value(dir, "mi,mdss-dsi-doze-lbm-command", inverted, &dbv_lbm);
+                      return 1;
+                  }
               }
               DIR *d = opendir(dir);
               if (!d) return 0;
               struct dirent *e;
               int found = 0;
-              while (!found && depth < 8 && (e = readdir(d))) {
-                  if (e->d_name[0] == '.' || e->d_type != DT_DIR) continue;
+              while (!found && depth < 10 && (e = readdir(d))) {
+                  if (e->d_name[0] == '.' || (e->d_type != DT_DIR && e->d_type != DT_UNKNOWN)) continue;
                   char sub[512];
                   if (snprintf(sub, sizeof(sub), "%s/%s", dir, e->d_name) >= (int)sizeof(sub)) continue;
-                  found = dt_scan(sub, depth + 1, key);
+                  found = dt_scan(sub, depth + 1, key, inside, inverted);
               }
               closedir(d);
               return found;
@@ -223,11 +239,11 @@ jobs:
 
           static void load_panel(void) {
               char b[96] = {0};
+              static char cmd[8192];
               if (read_node(DISP "panel_info", b, sizeof(b)) > 0) {
                   char *eq = strchr(b, '=');
                   snprintf(panel, sizeof(panel), "%s", eq ? eq + 1 : b);
               }
-              static char cmd[8192];
               const char *key = panel;
               if (read_node(CMDLINE, cmd, sizeof(cmd)) > 0) {
                   char *v = strstr(cmd, "msm_drm.dsi_display0=");
@@ -240,9 +256,8 @@ jobs:
               const char *prefix[] = {"qcom,", "mdss_", "dsi_", "panel_"};
               for (int i = 0; i < 4; i++)
                   if (!strncmp(key, prefix[i], strlen(prefix[i]))) key += strlen(prefix[i]);
-              int found = *key && dt_scan(DTROOT, 0, key);
-              if (!found) found = dt_scan(DTROOT, 0, "mdss_dsi");
-              say("panel=%s dt=%d hbm=%d lbm=%d inverted=%d", panel, found, dbv_hbm, dbv_lbm, dbv_inverted);
+              int found = *key && dt_scan(DTROOT, 0, key, 0, 0);
+              say("panel=%s dt=%d doze_dbv hbm=%d lbm=%d", panel, found, dbv_hbm, dbv_lbm);
           }
 
           static void set_doze(int level) {
@@ -273,30 +288,20 @@ jobs:
               return r ? -1 : 0;
           }
 
-          static int write_dbv(int dbv) {
-              int hi = (dbv >> 8) & 0xff, lo = dbv & 0xff;
-              char c[64];
-              snprintf(c, sizeof(c), "00 00 00 39 00 00 00 00 00 03 51 %02X %02X",
-                       dbv_inverted ? hi : lo, dbv_inverted ? lo : hi);
-              return write_node(DISP "mipi_rw", c);
+          static int live_doze(void) {
+              char v[PROP_VALUE_MAX] = {0};
+              int s = __system_property_get("debug.tracing.screen_state", v) > 0 ? atoi(v) : 0;
+              return s == 3 || s == 4;
+          }
+
+          static int target_dbv(void) {
+              return aod_level == 1 ? dbv_hbm : dbv_lbm;
           }
 
           static void pin(void) {
-              static int logged = 0;
-              int s = screen;
-              if (s != 3 && s != 4) return;
-              int level = aod_level;
-              int dbv = level == 1 ? dbv_hbm : dbv_lbm;
-              if (dbv > 0) {
-                  int r = write_dbv(dbv);
-                  if (r && logged < 4) {
-                      logged++;
-                      say("mipi_rw failed");
-                  }
-              } else {
-                  set_doze(0);
-                  set_doze(level);
-              }
+              int target = target_dbv();
+              if (!live_doze() || read_long(BL "brightness") == target) return;
+              write_long(BL "brightness", target);
           }
 
           static void apply_level(int level) {
@@ -308,9 +313,12 @@ jobs:
           }
 
           static void on_lux(float lux) {
-              static int logged = 0;
-              if (fixed_level) return;
+              static int logged = 0, first = 1;
               int level = lux >= LUX_HBM ? 1 : lux <= LUX_LBM ? 2 : aod_level;
+              if (first) {
+                  first = 0;
+                  say("first lux=%d level=%d", (int)lux, level);
+              }
               if (level == aod_level) return;
               if (logged < 64) {
                   logged++;
@@ -407,7 +415,6 @@ jobs:
 
           static void als_sync(int want, int refresh) {
               static int reported = -1;
-              if (fixed_level) return;
               if (!want) {
                   if (als_on) als_enable(0);
                   als_on = 0;
@@ -524,50 +531,53 @@ jobs:
           }
 
           static void *aod(void *arg) {
-              char tmp[32];
+              char tmp[512];
               uint64_t events;
-              int dozing = 0, last = 0, seen = 0;
-              long long settle = 0, check = 0, restore = 0, retry = 0;
-              long last_bl = -1;
+              int dozing = 0, last = 0, writes = 0;
+              long long settle = 0, check = 0, wake = 0, touch = 0, retry = 0;
+              long last_on = -1;
               int bl_fd = open(BL "actual_brightness", O_RDONLY | O_CLOEXEC);
+              int in_fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
               (void)arg;
+              if (in_fd >= 0 && inotify_add_watch(in_fd, BL "brightness", IN_MODIFY) < 0) say("inotify failed");
               if (bl_fd >= 0 && read(bl_fd, tmp, sizeof(tmp)) < 0) say("backlight read failed");
               for (;;) {
-                  struct pollfd fds[2] = {{wake_fd, POLLIN, 0}, {bl_fd, POLLPRI | POLLERR, 0}};
+                  struct pollfd fds[3] = {{wake_fd, POLLIN, 0}, {bl_fd, POLLPRI | POLLERR, 0}, {in_fd, POLLIN, 0}};
                   long long now = now_ms(CLOCK_MONOTONIC);
-                  long long deadline[3] = {settle, check, restore};
-                  long long wait = dozing ? 1000 : (screen == 2 && !als_on && !fixed_level) ? 5000 : -1;
-                  for (int i = 0; i < 3; i++) {
+                  long long deadline[4] = {settle, check, wake, touch};
+                  long long wait = dozing ? 200 : (screen == 2 && !als_on) ? 5000 : -1;
+                  for (int i = 0; i < 4; i++) {
                       if (!deadline[i]) continue;
                       long long left = deadline[i] > now ? deadline[i] - now : 0;
                       if (wait < 0 || left < wait) wait = left;
                   }
-                  if (poll(fds, 2, (int)wait) < 0) continue;
-                  int notified = 0;
+                  if (poll(fds, 3, (int)wait) < 0) continue;
                   if (fds[1].revents & (POLLPRI | POLLERR)) {
                       lseek(bl_fd, 0, SEEK_SET);
-                      notified = read(bl_fd, tmp, sizeof(tmp)) > 0;
+                      if (read(bl_fd, tmp, sizeof(tmp)) < 0) bl_fd = -1;
                   }
+                  if (fds[2].revents & POLLIN)
+                      while (read(in_fd, tmp, sizeof(tmp)) > 0) continue;
                   now = now_ms(CLOCK_MONOTONIC);
                   if (fds[0].revents & POLLIN && read(wake_fd, &events, sizeof(events)) > 0) {
                       int s = screen;
                       int doze = s == 3 || s == 4;
                       if (doze && !dozing) {
                           dozing = 1;
-                          seen = 0;
-                          last_bl = -1;
+                          writes = 0;
+                          wake = 0;
                           diag(1);
                           say("aod enter state=%d level=%d bl=%ld", s, (int)aod_level, read_long(BL "brightness"));
                           set_doze(aod_level);
                           als_sync(1, 1);
                           settle = now + SETTLE_MS;
                           check = now + CHECK_MS;
-                          restore = 0;
                       } else if (!doze && dozing) {
                           dozing = 0;
                           settle = check = 0;
                           set_doze(0);
-                          if (s == 2) restore = now + RESTORE_MS;
+                          if (s == 2) wake = now + WAKE_MS;
+                          say("aod to=%d bl_rewrites=%d level=%d", s, writes, (int)aod_level);
                           diag(0);
                       } else if (doze && s != last && !check) {
                           check = now + 300;
@@ -575,18 +585,15 @@ jobs:
                       if (s == 2 && last != 2) als_sync(1, 1);
                       if (s == 1 && last != 1) {
                           als_sync(0, 0);
-                          log_touch();
+                          touch = now + TOUCH_MS;
                       }
                       last = s;
                   }
-                  if (dozing) {
-                      long bl = read_long(BL "brightness");
-                      if (bl != last_bl && seen < 12) {
-                          seen++;
-                          say("aod bl=%ld state=%d", bl, (int)screen);
-                      }
-                      if (!settle && (notified || bl != last_bl)) pin();
-                      last_bl = bl;
+                  long bl = read_long(BL "brightness");
+                  if (!dozing && screen == 2 && bl > RAMP_FLOOR && bl != dbv_hbm && bl != dbv_lbm) last_on = bl;
+                  if (dozing && bl >= 0 && bl != target_dbv() && (bl <= RAMP_FLOOR || !settle)) {
+                      writes++;
+                      pin();
                   }
                   if (settle && now >= settle) {
                       settle = 0;
@@ -599,14 +606,15 @@ jobs:
                           pin();
                       }
                   }
-                  if (restore && now >= restore) {
-                      restore = 0;
-                      if (screen == 2) {
-                          long v = read_long(BL "brightness");
-                          if (v > 0) write_long(BL "brightness", v);
-                      }
+                  if (wake && now >= wake) {
+                      wake = 0;
+                      if (screen == 2 && last_on > 0 && (bl == dbv_hbm || bl == dbv_lbm)) write_long(BL "brightness", last_on);
                   }
-                  if (screen == 2 && !als_on && !fixed_level && now - retry > 5000) {
+                  if (touch && now >= touch) {
+                      touch = 0;
+                      if (screen == 1) log_touch();
+                  }
+                  if (screen == 2 && !als_on && now - retry > 5000) {
                       retry = now;
                       als_sync(1, 0);
                   }
@@ -663,7 +671,7 @@ jobs:
                   v[0] = s == 3 ? 1 : s == 2 ? 2 : s == 4 ? 3 : 0;
                   return 0;
               case 217:
-                  v[0] = aod_caps;
+                  v[0] = AOD_CAPS;
                   return 0;
               case 8:
               case 30:
@@ -684,7 +692,7 @@ jobs:
           static int32_t set_feature(int id, int32_t value) {
               switch (id) {
               case 7:
-                  if (!fixed_level) apply_level(value == 1 ? 2 : 1);
+                  apply_level(value == 1 ? 2 : 1);
                   return 0;
               case 12:
                   if (screen != 2 || set_hbm(value > 0)) return -1;
@@ -779,15 +787,8 @@ jobs:
 
           int main(void) {
               pthread_t thread;
-              char prop[PROP_VALUE_MAX] = {0};
               if (!load_binder()) return 1;
-              int level = __system_property_get("persist.vendor.dpf.aod_level", prop) > 0 ? atoi(prop) : 0;
-              if (level == 1 || level == 2) {
-                  aod_level = level;
-                  fixed_level = 1;
-              }
-              if (__system_property_get("persist.vendor.dpf.aod_caps", prop) > 0) aod_caps = atoi(prop);
-              say("start v3 auto=%d caps=%d", !fixed_level, aod_caps);
+              say("start v4");
               load_panel();
               wake_fd = eventfd(0, EFD_CLOEXEC);
               sm_class = AIBinder_Class_define(SM_NAME, on_create, on_destroy, on_ignore);
@@ -842,8 +843,8 @@ jobs:
           cat > mod/module.prop <<'EOF'
           id=dpf_bridge_test
           name=Display HAL Bridge (test)
-          version=v3
-          versionCode=3
+          version=v4
+          versionCode=4
           author=fzr
           description=Test build of the topaz display HAL bridge for ColorOS
           EOF
