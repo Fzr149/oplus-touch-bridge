@@ -53,6 +53,8 @@ jobs:
           static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
           static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
           static uint32_t mask;
+          static int pref, pend, recheck;
+          static unsigned wgen;
           static int master = 1;
           static int dwant = 0, have = -1, savereq = -1, saved = -1;
           static pthread_cond_t acv = PTHREAD_COND_INITIALIZER;
@@ -802,6 +804,7 @@ jobs:
                   saved = ls;
                   w = ls >= 0 ? ls : (pl("vendor.touchbridge.dt2w_default", 1, 10) ? 1 : 0);
               if (pl("persist.vendor.touchbridge.hwonly", 0, 10)) w = 1;
+                  pref = w;
                   if (w) mask |= dtm();
                   else mask &= ~dtm();
                   if (dwant != w) {
@@ -877,10 +880,62 @@ jobs:
               pthread_mutex_unlock(&mu);
           }
 
+          static void commit(int on)
+          {
+              int rd = ready();
+              if (on != dwant) {
+                  if (on || rd) {
+                      dwant = on;
+                      touched = 1;
+                      pthread_cond_signal(&acv);
+                  } else {
+                      lg("dt2w off request deferred until unlock (keeping %d)", dwant);
+                  }
+              }
+              if (on != saved && (on || rd)) {
+                  saved = on;
+                  savereq = on;
+                  touched = 1;
+                  pthread_cond_signal(&acv);
+              }
+          }
+          
+          static void apply(void)
+          {
+              commit(pl("persist.vendor.touchbridge.hwonly", 0, 10) ? 1 : master && pref);
+          }
+
+          static int dtset(void)
+          {
+              static const char* k[2] = {"oplus_customize_gesture_double_touch_on", "oplus_customize_gesture_double_touch"};
+              int r = -1;
+              for (int i = 0; i < 2 && r < 0; i++) {
+                  int fd[2], st = 0;
+                  char v[16] = "";
+                  if (pipe(fd)) return -1;
+                  pid_t p = fork();
+                  if (p == 0) {
+                      dup2(fd[1], 1);
+                      close(fd[0]);
+                      close(fd[1]);
+                      execl("/system/bin/cmd", "cmd", "settings", "--user", "current", "get", "secure", k[i], (char*)NULL);
+                      _exit(127);
+                  }
+                  close(fd[1]);
+                  if (p > 0 && read(fd[0], v, sizeof v - 1) > 0) {
+                      if (v[0] == '1') r = 1;
+                      else if (v[0] == '0') r = 0;
+                  }
+                  close(fd[0]);
+                  if (p > 0) waitpid(p, &st, 0);
+              }
+              return r;
+          }
+
           static int nwrite(int d, int f, const char* s)
           {
               unsigned long v;
-              int on, dz, rd;
+              int dz;
               uint32_t old;
               int om;
               if (!s) return -1;
@@ -916,7 +971,7 @@ jobs:
                   once(f, "(write)");
                   return (int)strlen(s);
               }
-              v = strtoul(s, NULL, f == 21 ? 16 : 10);
+              v = strtoul(s, NULL, 10);
               pthread_mutex_lock(&mu);
               old = mask;
               om = master;
@@ -926,29 +981,21 @@ jobs:
               } else {
                   mask = (uint32_t)v;
               }
-              on = master && (mask & dtm()) != 0;
-              dz = (mask & zm()) != 0 && pl("vendor.touchbridge.doze_taps", 2, 10) > 0;
-              if (pl("persist.vendor.touchbridge.hwonly", 0, 10)) on = 1;
-              rd = ready();
-              if (on != dwant) {
-                  if (on || rd) {
-                      dwant = on;
-                      touched = 1;
-                      pthread_cond_signal(&acv);
+              if (f == 21) {
+                  wgen++;
+                  if (mask & dtm()) {
+                      pref = 1;
+                      pend = recheck = 0;
                   } else {
-                      lg("dt2w off request deferred until unlock (keeping %d)", dwant);
+                      recheck = 1;
                   }
               }
-              if (on != saved && (on || rd)) {
-                  saved = on;
-                  savereq = on;
-                  touched = 1;
-                  pthread_cond_signal(&acv);
-              }
+              dz = (mask & zm()) != 0 && pl("vendor.touchbridge.doze_taps", 2, 10) > 0;
+              apply();
               setdoze(dz);
               if (old != mask || om != master || pl("vendor.touchbridge.log", 0, 10))
-                  lg("write flag=%d val=%s mask %x->%x master=%d on=%d uid=%d pid=%d", f, s, (unsigned)old,
-                     (unsigned)mask, master, on, B.cuid ? (int)B.cuid() : -1, B.cpid ? (int)B.cpid() : -1);
+                  lg("write flag=%d val=%s mask %x->%x master=%d pref=%d uid=%d pid=%d", f, s, (unsigned)old,
+                     (unsigned)mask, master, pref, B.cuid ? (int)B.cuid() : -1, B.cpid ? (int)B.cpid() : -1);
               pthread_mutex_unlock(&mu);
               return (int)strlen(s);
           }
@@ -1090,7 +1137,7 @@ jobs:
               rdf(p, g, sizeof g);
               printf("boot=%.1f mono=%.1f deepsleep=%.1f suspends=%s gesture=[%s]\n", bs, ms, bs - ms, s, g);
               {
-                  static char r[4096] = "v12 last off: none (lock >30s, unlock, run again)";
+                  static char r[4096] = "v13 last off: none (lock >30s, unlock, run again)";
                   char sc[96] = "-";
                   __system_property_get("debug.tracing.screen_state", sc);
                   snprintf(p, sizeof p, "%s/data/local/tmp/tb_ds.txt", root);
@@ -1377,7 +1424,7 @@ jobs:
               static char s[1024];
               char p[200];
               int fd, i, k, n;
-              n = snprintf(s, sizeof s, "v12 off=%.0fs deepsleep=%.0fs (%.0f%%) suspends=+%ld prox_stuck=%d restrict=%d call=%d rc=%d\nwake:",
+              n = snprintf(s, sizeof s, "v13 off=%.0fs deepsleep=%.0fs (%.0f%%) suspends=+%ld prox_stuck=%d restrict=%d call=%d rc=%d\nwake:",
                            w, d, w > 0 ? d * 100 / w : 0, sus, stuck, res, call, rc);
               for (k = 0; k < 4; k++) {
                   long best = 0;
@@ -1415,9 +1462,37 @@ jobs:
               (void)a;
               while (!bootdone()) sleep(2);
               sop("enable", NULL);
+              pthread_mutex_lock(&mu);
+              recheck = 1;
+              pthread_mutex_unlock(&mu);
               for (;;) {
                   usleep(250000);
                   pthread_mutex_lock(&mu);
+                  if (recheck) {
+                      unsigned n = wgen;
+                      recheck = 0;
+                      pthread_mutex_unlock(&mu);
+                      int w = dtset();
+                      pthread_mutex_lock(&mu);
+                      if (n == wgen) {
+                          lg("dt2w setting=%d mask=%x pref=%d", w, (unsigned)mask, pref);
+                          if (w >= 0) {
+                              pref = w;
+                              pend = 0;
+                              apply();
+                          } else if (!(mask & dtm())) {
+                              pend = 12;
+                          }
+                      }
+                  }
+                  if (pend) {
+                      if (pl("debug.tracing.screen_state", 0, 10) != 2) {
+                          pend = 0;
+                      } else if (--pend == 0) {
+                          pref = 0;
+                          apply();
+                      }
+                  }
                   dt = dwant;
                   pthread_mutex_unlock(&mu);
                   if (dt == 1 && !scron()) {
@@ -1590,8 +1665,8 @@ jobs:
           cat > mod/module.prop <<'EOF'
           id=touchbridge
           name=Touch HAL Bridge topaz
-          version=12
-          versionCode=12
+          version=13
+          versionCode=13
           author=fzr
           description=IOplusTouch bridge for topaz ColorOS, bind mounted over the odm binary at boot
           EOF
