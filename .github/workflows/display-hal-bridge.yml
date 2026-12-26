@@ -56,7 +56,6 @@ jobs:
           #define CHECK_MS 2500
           #define TOUCH_MS 2000
           #define AOD_CAPS 15
-          #define RAMP_FLOOR 40
           #define MAX_VALUES 1024
           #define SENSOR_LIGHT 5
           #define PAYLOAD_SCALAR 4
@@ -665,7 +664,7 @@ jobs:
                           say("aod enter state=%d level=%d bl=%ld", s, (int)aod_level, req);
                           shadowed = shadow_on();
                           set_doze(aod_level);
-                          if (req <= RAMP_FLOOR) pin();
+                          pin();
                           als_sync(1, 1);
                           settle = now + SETTLE_MS;
                           check = now + CHECK_MS;
@@ -704,8 +703,7 @@ jobs:
                               logged++;
                               say("fw bl=%ld in doze settle=%d", v, settle != 0);
                           }
-                          if (!settle || v <= RAMP_FLOOR) pin();
-                          else if (shadowed) panel_write(v);
+                          pin();
                       }
                   }
                   if (settle && now >= settle) {
@@ -897,7 +895,7 @@ jobs:
           int main(void) {
               pthread_t thread;
               if (!load_binder()) return 1;
-              say("start v5");
+              say("start v6");
               load_panel();
               wake_fd = eventfd(0, EFD_CLOEXEC);
               sm_class = AIBinder_Class_define(SM_NAME, on_create, on_destroy, on_ignore);
@@ -952,8 +950,8 @@ jobs:
           cat > mod/module.prop <<'EOF'
           id=dpf_bridge_test
           name=Display HAL Bridge (test)
-          version=v5
-          versionCode=5
+          version=v6
+          versionCode=6
           author=fzr
           description=Test build of the topaz display HAL bridge for ColorOS
           EOF
