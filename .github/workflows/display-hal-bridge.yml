@@ -10,12 +10,14 @@ jobs:
         run: |
           mkdir -p out/odm/bin/hw out/odm/etc/init out/odm/etc/vintf/manifest mod/bin
           cat > bridge.c <<'EOF'
+          #define _GNU_SOURCE
           #include <android/log.h>
           #include <dirent.h>
           #include <dlfcn.h>
           #include <fcntl.h>
           #include <poll.h>
           #include <pthread.h>
+          #include <sched.h>
           #include <stdarg.h>
           #include <stdint.h>
           #include <stdio.h>
@@ -24,8 +26,10 @@ jobs:
           #include <sys/eventfd.h>
           #include <sys/inotify.h>
           #include <sys/ioctl.h>
+          #include <sys/mount.h>
           #include <sys/stat.h>
           #include <sys/system_properties.h>
+          #include <sys/wait.h>
           #include <time.h>
           #include <unistd.h>
 
@@ -37,6 +41,7 @@ jobs:
           #define FEATURE_DEV "/dev/mi_display/disp_feature"
           #define WAKEUP "/sys/class/wakeup"
           #define CMDLINE "/proc/cmdline"
+          #define SHADOW "/dev/dpf_bl"
           #endif
 
           #define HAL_NAME "vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature"
@@ -49,7 +54,6 @@ jobs:
           #define LUX_LBM 10.0f
           #define SETTLE_MS 1000
           #define CHECK_MS 2500
-          #define WAKE_MS 800
           #define TOUCH_MS 2000
           #define AOD_CAPS 15
           #define RAMP_FLOOR 40
@@ -118,6 +122,7 @@ jobs:
           static int dbv_hbm = 245, dbv_lbm = 20;
           static char panel[96];
           static int wake_fd = -1;
+          static int panel_fd = -1;
           static int als_on;
           static int32_t cache[4096];
           static void *sm_class, *eq_class, *queue, *cb_binder;
@@ -298,10 +303,85 @@ jobs:
               return aod_level == 1 ? dbv_hbm : dbv_lbm;
           }
 
+
+          static void panel_write(long v) {
+              char s[24];
+              int n = snprintf(s, sizeof(s), "%ld\n", v);
+              if (v >= 0 && panel_fd >= 0 && pwrite(panel_fd, s, (size_t)n, 0) != n) say("panel write %ld failed", v);
+          }
+
+          static int composer_pid(void) {
+              DIR *d = opendir("/proc");
+              struct dirent *e;
+              int pid = 0;
+              if (!d) return 0;
+              while (!pid && (e = readdir(d))) {
+                  char path[300], cmd[160];
+                  if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+                  snprintf(path, sizeof(path), "/proc/%s/cmdline", e->d_name);
+                  if (read_node(path, cmd, sizeof(cmd)) > 0 &&
+                      (strstr(cmd, "composer-service") || strstr(cmd, "graphics.composer")))
+                      pid = atoi(e->d_name);
+              }
+              closedir(d);
+              return pid;
+          }
+
+          static int shadow_mount(int on, int pid) {
+              char path[64];
+              int ns = -1, status = 0;
+              if (pid) {
+                  snprintf(path, sizeof(path), "/proc/%d/ns/mnt", pid);
+                  ns = open(path, O_RDONLY | O_CLOEXEC);
+              }
+              pid_t child = fork();
+              if (!child) {
+                  int n = 0;
+                  if (ns >= 0 && setns(ns, CLONE_NEWNS)) _exit(100);
+                  if (on) _exit(mount(SHADOW, BL "brightness", NULL, MS_BIND, NULL) ? 101 : 0);
+                  while (n < 8 && !umount2(BL "brightness", MNT_DETACH)) n++;
+                  _exit(n);
+              }
+              if (ns >= 0) close(ns);
+              if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status)) return -1;
+              return WEXITSTATUS(status);
+          }
+
+          static int shadow_on(void) {
+              static int logged = 0;
+              long v = read_long(BL "brightness");
+              int fd = open(SHADOW, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+              if (fd < 0) return 0;
+              fchmod(fd, 0666);
+              dprintf(fd, "%ld\n", v < 0 ? 0 : v);
+              close(fd);
+              if (panel_fd < 0) return 0;
+              int pid = composer_pid();
+              int r = shadow_mount(1, pid);
+              if (!logged || r) {
+                  logged = 1;
+                  say("shadow=%d composer=%d", r, pid);
+              }
+              return r == 0;
+          }
+
+          static void shadow_off(void) {
+              shadow_mount(0, composer_pid());
+              panel_write(read_long(SHADOW));
+          }
+
+          static void shadow_init(void) {
+              int stale = shadow_mount(0, composer_pid());
+              panel_fd = open(BL "brightness", O_WRONLY | O_CLOEXEC);
+              if (stale > 0 && stale < 100) panel_write(read_long(SHADOW));
+              int fd = open(SHADOW, O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
+              if (fd >= 0) close(fd);
+          }
+
           static void pin(void) {
               int target = target_dbv();
-              if (!live_doze() || read_long(BL "brightness") == target) return;
-              write_long(BL "brightness", target);
+              if (!live_doze() || read_long(BL "actual_brightness") == target) return;
+              panel_write(target);
           }
 
           static void apply_level(int level) {
@@ -488,17 +568,29 @@ jobs:
               }
           }
 
+
           static void log_touch(void) {
               static char last[200];
-              char a[48] = "-", b[48] = "-", c[48] = "-", line[200];
+              static int dumps = 0;
+              char a[48] = "-", b[48] = "-", c[48] = "-", line[200], l[220];
               read_node("/proc/tp_gesture", a, sizeof(a));
               read_node("/sys/touchscreen/double_tap", b, sizeof(b));
               read_node("/sys/bus/i2c/devices/1-0038/fts_gesture_mode", c, sizeof(c));
-              snprintf(line, sizeof(line), "screen off tp_gesture=%s double_tap=%s fts=%s", a, b, c);
+              snprintf(line, sizeof(line), "screen %d tp_gesture=%s double_tap=%s fts=%s", (int)screen, a, b, c);
               if (strcmp(line, last)) {
                   snprintf(last, sizeof(last), "%s", line);
                   say("%s", line);
               }
+              if ((!strstr(c, "Off") && strcmp(c, "0")) || dumps >= 8) return;
+              dumps++;
+              say("gesture off at screen off, touch-bridge tail:");
+              FILE *f = popen("/system/bin/logcat -d -s touch-bridge 2>/dev/null | tail -n 12", "r");
+              if (!f) return;
+              while (fgets(l, sizeof(l), f)) {
+                  l[strcspn(l, "\n")] = 0;
+                  say("touch| %s", l);
+              }
+              pclose(f);
           }
 
           struct prop {
@@ -530,23 +622,26 @@ jobs:
               return NULL;
           }
 
+
           static void *aod(void *arg) {
               char tmp[512];
               uint64_t events;
-              int dozing = 0, last = 0, writes = 0;
-              long long settle = 0, check = 0, wake = 0, touch = 0, retry = 0;
-              long last_on = -1;
+              int dozing = 0, shadowed = 0, last = 0, writes = 0, logged = 0;
+              long long settle = 0, check = 0, touch = 0, retry = 0;
+              long req = -1, seen = -1;
+              (void)arg;
+              shadow_init();
               int bl_fd = open(BL "actual_brightness", O_RDONLY | O_CLOEXEC);
               int in_fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
-              (void)arg;
-              if (in_fd >= 0 && inotify_add_watch(in_fd, BL "brightness", IN_MODIFY) < 0) say("inotify failed");
+              if (in_fd >= 0 && (inotify_add_watch(in_fd, BL "brightness", IN_MODIFY) < 0 ||
+                                 inotify_add_watch(in_fd, SHADOW, IN_MODIFY) < 0)) say("inotify failed");
               if (bl_fd >= 0 && read(bl_fd, tmp, sizeof(tmp)) < 0) say("backlight read failed");
               for (;;) {
                   struct pollfd fds[3] = {{wake_fd, POLLIN, 0}, {bl_fd, POLLPRI | POLLERR, 0}, {in_fd, POLLIN, 0}};
                   long long now = now_ms(CLOCK_MONOTONIC);
-                  long long deadline[4] = {settle, check, wake, touch};
-                  long long wait = dozing ? 200 : (screen == 2 && !als_on) ? 5000 : -1;
-                  for (int i = 0; i < 4; i++) {
+                  long long deadline[3] = {settle, check, touch};
+                  long long wait = dozing ? (shadowed ? -1 : 200) : (screen == 2 && !als_on) ? 5000 : -1;
+                  for (int i = 0; i < 3; i++) {
                       if (!deadline[i]) continue;
                       long long left = deadline[i] > now ? deadline[i] - now : 0;
                       if (wait < 0 || left < wait) wait = left;
@@ -565,19 +660,30 @@ jobs:
                       if (doze && !dozing) {
                           dozing = 1;
                           writes = 0;
-                          wake = 0;
                           diag(1);
-                          say("aod enter state=%d level=%d bl=%ld", s, (int)aod_level, read_long(BL "brightness"));
+                          req = seen = read_long(BL "brightness");
+                          say("aod enter state=%d level=%d bl=%ld", s, (int)aod_level, req);
+                          shadowed = shadow_on();
                           set_doze(aod_level);
+                          if (req <= RAMP_FLOOR) pin();
                           als_sync(1, 1);
                           settle = now + SETTLE_MS;
                           check = now + CHECK_MS;
+                          touch = now + TOUCH_MS;
                       } else if (!doze && dozing) {
                           dozing = 0;
                           settle = check = 0;
+                          if (shadowed) {
+                              shadow_off();
+                          } else {
+                              long cur = read_long(BL "brightness");
+                              if (cur != target_dbv()) req = cur;
+                              panel_write(req);
+                          }
                           set_doze(0);
-                          if (s == 2) wake = now + WAKE_MS;
-                          say("aod to=%d bl_rewrites=%d level=%d", s, writes, (int)aod_level);
+                          say("aod to=%d fw_writes=%d restore=%ld shadow=%d", s, writes,
+                              read_long(BL "actual_brightness"), shadowed);
+                          shadowed = 0;
                           diag(0);
                       } else if (doze && s != last && !check) {
                           check = now + 300;
@@ -589,11 +695,18 @@ jobs:
                       }
                       last = s;
                   }
-                  long bl = read_long(BL "brightness");
-                  if (!dozing && screen == 2 && bl > RAMP_FLOOR && bl != dbv_hbm && bl != dbv_lbm) last_on = bl;
-                  if (dozing && bl >= 0 && bl != target_dbv() && (bl <= RAMP_FLOOR || !settle)) {
-                      writes++;
-                      pin();
+                  if (dozing) {
+                      long v = read_long(shadowed ? SHADOW : BL "brightness");
+                      if (v >= 0 && v != (shadowed ? seen : target_dbv())) {
+                          seen = req = v;
+                          writes++;
+                          if (logged < 24) {
+                              logged++;
+                              say("fw bl=%ld in doze settle=%d", v, settle != 0);
+                          }
+                          if (!settle || v <= RAMP_FLOOR) pin();
+                          else if (shadowed) panel_write(v);
+                      }
                   }
                   if (settle && now >= settle) {
                       settle = 0;
@@ -606,13 +719,9 @@ jobs:
                           pin();
                       }
                   }
-                  if (wake && now >= wake) {
-                      wake = 0;
-                      if (screen == 2 && last_on > 0 && (bl == dbv_hbm || bl == dbv_lbm)) write_long(BL "brightness", last_on);
-                  }
                   if (touch && now >= touch) {
                       touch = 0;
-                      if (screen == 1) log_touch();
+                      if (screen == 1 || screen == 3) log_touch();
                   }
                   if (screen == 2 && !als_on && now - retry > 5000) {
                       retry = now;
@@ -788,7 +897,7 @@ jobs:
           int main(void) {
               pthread_t thread;
               if (!load_binder()) return 1;
-              say("start v4");
+              say("start v5");
               load_panel();
               wake_fd = eventfd(0, EFD_CLOEXEC);
               sm_class = AIBinder_Class_define(SM_NAME, on_create, on_destroy, on_ignore);
@@ -843,8 +952,8 @@ jobs:
           cat > mod/module.prop <<'EOF'
           id=dpf_bridge_test
           name=Display HAL Bridge (test)
-          version=v4
-          versionCode=4
+          version=v5
+          versionCode=5
           author=fzr
           description=Test build of the topaz display HAL bridge for ColorOS
           EOF
