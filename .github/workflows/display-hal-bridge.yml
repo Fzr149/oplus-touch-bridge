@@ -55,6 +55,10 @@ jobs:
           #define SETTLE_MS 1000
           #define CHECK_MS 2500
           #define TOUCH_MS 2000
+          #define ALS_MS 2000
+          #define RESAMPLE_MS 30000
+          #define PROBE_MS 15000
+          #define SUSPEND "/sys/power/suspend_stats/"
           #define AOD_CAPS 15
           #define MAX_VALUES 1024
           #define SENSOR_LIGHT 5
@@ -535,15 +539,22 @@ jobs:
               static struct wake before[384], after[384];
               static int count;
               static long long boot, mono;
+              static long ok0, fail0;
               if (enter) {
                   boot = now_ms(CLOCK_BOOTTIME);
                   mono = now_ms(CLOCK_MONOTONIC);
                   count = wake_snapshot(before, 384);
+                  ok0 = read_long(SUSPEND "success");
+                  fail0 = read_long(SUSPEND "fail");
                   return;
               }
               long long total = now_ms(CLOCK_BOOTTIME) - boot;
               long long awake = now_ms(CLOCK_MONOTONIC) - mono;
               say("aod exit total=%llds deepsleep=%llds", total / 1000, (total - awake) / 1000);
+              char dev[64] = "-";
+              read_node(SUSPEND "last_failed_dev", dev, sizeof(dev));
+              say("suspend ok=+%ld fail=+%ld last_fail=%s", read_long(SUSPEND "success") - ok0,
+                  read_long(SUSPEND "fail") - fail0, dev);
               if (total < 10000) return;
               int n = wake_snapshot(after, 384);
               for (int top = 0; top < 3; top++) {
@@ -567,6 +578,25 @@ jobs:
               }
           }
 
+
+          static void probe(void) {
+              char l[200], w[200] = "-";
+              int active = 0, n = 0;
+              read_node("/sys/power/wake_lock", w, sizeof(w));
+              say("probe wake_lock=%s", w);
+              FILE *f = popen("/system/bin/dumpsys sensorservice 2>/dev/null", "r");
+              if (!f) return;
+              while (fgets(l, sizeof(l), f)) {
+                  l[strcspn(l, "\n")] = 0;
+                  if (!strncmp(l, "Active sensors", 14)) active = 1;
+                  else if (!strncmp(l, "Socket", 6)) active = 0;
+                  else if (active && n < 10) {
+                      n++;
+                      say("sensor %s", l);
+                  }
+              }
+              pclose(f);
+          }
 
           static void log_touch(void) {
               static char last[200];
@@ -627,6 +657,7 @@ jobs:
               uint64_t events;
               int dozing = 0, shadowed = 0, last = 0, writes = 0, logged = 0;
               long long settle = 0, check = 0, touch = 0, retry = 0;
+              long long als_off = 0, sampled = 0, probe_at = 0;
               long req = -1, seen = -1;
               (void)arg;
               shadow_init();
@@ -638,9 +669,9 @@ jobs:
               for (;;) {
                   struct pollfd fds[3] = {{wake_fd, POLLIN, 0}, {bl_fd, POLLPRI | POLLERR, 0}, {in_fd, POLLIN, 0}};
                   long long now = now_ms(CLOCK_MONOTONIC);
-                  long long deadline[3] = {settle, check, touch};
+                  long long deadline[5] = {settle, check, touch, als_off, probe_at};
                   long long wait = dozing ? (shadowed ? -1 : 200) : (screen == 2 && !als_on) ? 5000 : -1;
-                  for (int i = 0; i < 3; i++) {
+                  for (int i = 0; i < 5; i++) {
                       if (!deadline[i]) continue;
                       long long left = deadline[i] > now ? deadline[i] - now : 0;
                       if (wait < 0 || left < wait) wait = left;
@@ -650,7 +681,8 @@ jobs:
                       lseek(bl_fd, 0, SEEK_SET);
                       if (read(bl_fd, tmp, sizeof(tmp)) < 0) bl_fd = -1;
                   }
-                  if (fds[2].revents & POLLIN)
+                  int wrote = fds[2].revents & POLLIN;
+                  if (wrote)
                       while (read(in_fd, tmp, sizeof(tmp)) > 0) continue;
                   now = now_ms(CLOCK_MONOTONIC);
                   if (fds[0].revents & POLLIN && read(wake_fd, &events, sizeof(events)) > 0) {
@@ -666,12 +698,16 @@ jobs:
                           set_doze(aod_level);
                           pin();
                           als_sync(1, 1);
+                          sampled = now_ms(CLOCK_BOOTTIME);
+                          als_off = now + ALS_MS;
+                          probe_at = now + PROBE_MS;
                           settle = now + SETTLE_MS;
                           check = now + CHECK_MS;
                           touch = now + TOUCH_MS;
                       } else if (!doze && dozing) {
                           dozing = 0;
                           settle = check = 0;
+                          als_off = probe_at = 0;
                           if (shadowed) {
                               shadow_off();
                           } else {
@@ -690,6 +726,7 @@ jobs:
                       if (s == 2 && last != 2) als_sync(1, 1);
                       if (s == 1 && last != 1) {
                           als_sync(0, 0);
+                          als_off = 0;
                           touch = now + TOUCH_MS;
                       }
                       last = s;
@@ -705,6 +742,19 @@ jobs:
                           }
                           pin();
                       }
+                  }
+                  if (dozing && wrote && !als_off && now_ms(CLOCK_BOOTTIME) - sampled >= RESAMPLE_MS) {
+                      sampled = now_ms(CLOCK_BOOTTIME);
+                      als_sync(1, 1);
+                      als_off = now + ALS_MS;
+                  }
+                  if (als_off && now >= als_off) {
+                      als_off = 0;
+                      if (dozing) als_sync(0, 0);
+                  }
+                  if (probe_at && now >= probe_at) {
+                      probe_at = 0;
+                      if (dozing) probe();
                   }
                   if (settle && now >= settle) {
                       settle = 0;
@@ -895,7 +945,7 @@ jobs:
           int main(void) {
               pthread_t thread;
               if (!load_binder()) return 1;
-              say("start v6");
+              say("start v7");
               load_panel();
               wake_fd = eventfd(0, EFD_CLOEXEC);
               sm_class = AIBinder_Class_define(SM_NAME, on_create, on_destroy, on_ignore);
@@ -950,8 +1000,8 @@ jobs:
           cat > mod/module.prop <<'EOF'
           id=dpf_bridge_test
           name=Display HAL Bridge (test)
-          version=v6
-          versionCode=6
+          version=v7
+          versionCode=7
           author=fzr
           description=Test build of the topaz display HAL bridge for ColorOS
           EOF
