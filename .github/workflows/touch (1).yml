@@ -1168,7 +1168,7 @@ jobs:
               *m = y.tv_sec + y.tv_nsec / 1e9;
           }
 
-          static long ws0[512], ws1[512];
+          static long ws0[512], ws1[512], wa[512], wb[512];
           static char wsn[512][48];
 
           static void wssnap(long* ev)
@@ -1437,7 +1437,7 @@ jobs:
               static char s[1024];
               char p[200];
               int fd, i, k, n;
-              n = snprintf(s, sizeof s, "v15 off=%.0fs deepsleep=%.0fs (%.0f%%) suspends=+%ld prox_stuck=%d restrict=%d call=%d rc=%d\nwake:",
+              n = snprintf(s, sizeof s, "v18 off=%.0fs deepsleep=%.0fs (%.0f%%) suspends=+%ld prox_stuck=%d restrict=%d call=%d rc=%d\nwake:",
                            w, d, w > 0 ? d * 100 / w : 0, sus, stuck, res, call, rc);
               for (k = 0; k < 4; k++) {
                   long best = 0;
@@ -1512,11 +1512,62 @@ jobs:
               return NULL;
           }
 
+          static void* snapshot(void* a)
+          {
+              static const char* st[] = {"success", "fail", "last_failed_dev", "last_failed_errno", "last_failed_step", NULL};
+              char p[200], v[256], l[512];
+              int i, k, n = 0, on = 0;
+              FILE* o;
+              FILE* f;
+              (void)a;
+              snprintf(p, sizeof p, "%s/data/local/tmp/tb_stuck.txt", root);
+              o = fopen(p, "w");
+              if (!o) return NULL;
+              for (i = 0; st[i]; i++) {
+                  snprintf(p, sizeof p, "%s/sys/power/suspend_stats/%s", root, st[i]);
+                  fprintf(o, "%s=%s\n", st[i], rdf(p, v, sizeof v) ? v : "");
+              }
+              snprintf(p, sizeof p, "%s/sys/power/wake_lock", root);
+              fprintf(o, "wake_lock=%s\n", rdf(p, v, sizeof v) ? v : "");
+              wssnap(wa);
+              sleep(5);
+              wssnap(wb);
+              fprintf(o, "wake_5s:");
+              for (k = 0; k < 6; k++) {
+                  long best = 0;
+                  int bi = -1;
+                  for (i = 0; i < 512; i++) {
+                      long d = (wa[i] >= 0 && wb[i] >= 0) ? wb[i] - wa[i] : 0;
+                      if (d > best) {
+                          best = d;
+                          bi = i;
+                      }
+                  }
+                  if (bi < 0) break;
+                  fprintf(o, " +%ld %s |", best, wsn[bi]);
+                  wb[bi] = wa[bi];
+              }
+              fprintf(o, "\n");
+              f = popen(DUMPSYS_PATH " sensorservice 2>/dev/null", "r");
+              if (f) {
+                  while (n < 150 && fgets(l, sizeof l, f)) {
+                      if (!strncmp(l, "Active sensors:", 15)) on = 1;
+                      if (on) {
+                          fputs(l, o);
+                          n++;
+                      }
+                  }
+                  pclose(f);
+              }
+              fclose(o);
+              return NULL;
+          }
+
           static void* sleeper(void* a)
           {
               double b0 = 0, m0 = 0, b1, m1;
               long s0 = 0;
-              int off = 0, res = 0, call = 0, rc = 0, t = 0, hits = 0, dt;
+              int off = 0, res = 0, call = 0, rc = 0, t = 0, hits = 0, dozen = 0, dt;
               (void)a;
               while (!bootdone()) sleep(2);
               sop("enable", NULL);
@@ -1529,6 +1580,8 @@ jobs:
                   long sc = pl("debug.tracing.screen_state", 0, 10);
                   if (sc != 2 && prevsc == 2 && aodon == 1) aodarm();
                   prevsc = sc;
+                  if (sc == 2) dozen = 0;
+                  else if (sc == 3 || sc == 4) dozen++;
                   pthread_mutex_lock(&mu);
                   if (recheck) {
                       unsigned n = wgen;
@@ -1557,7 +1610,7 @@ jobs:
                   }
                   dt = dwant;
                   pthread_mutex_unlock(&mu);
-                  if (dt == 1 && !scron()) {
+                  if ((dt == 1 || dozen >= 8) && !scron()) {
                       if (!off) {
                           off = 1;
                           res = call = rc = t = hits = 0;
@@ -1567,13 +1620,16 @@ jobs:
                       }
                       t++;
                       if (!res && t >= 40 && (t - 40) % 20 == 0) {
-                          if (!proxheld()) {
-                              hits = 0;
-                          } else if (++hits >= 2 && !(call = incall())) {
+                          if (dozen < 8) hits = proxheld() ? hits + 1 : 0;
+                          if ((dozen >= 8 || hits >= 2) && !(call = incall())) {
                               rc = sop("restrict", "com.android.server");
                               res = 1;
-                              lg("proximity stuck, sensors restricted rc=%d", rc);
+                              lg("sensors restricted aod=%d rc=%d", dozen >= 8, rc);
                           }
+                      }
+                      if (t == 160) {
+                          pthread_t th;
+                          if (!pthread_create(&th, NULL, snapshot, NULL)) pthread_detach(th);
                       }
                   } else if (off) {
                       off = 0;
@@ -1769,8 +1825,8 @@ jobs:
           cat > mod/module.prop <<'EOF'
           id=touchbridge
           name=Touch HAL Bridge topaz
-          version=15
-          versionCode=15
+          version=18
+          versionCode=18
           author=fzr
           description=IOplusTouch bridge for topaz ColorOS, bind mounted over the odm binary at boot
           EOF
