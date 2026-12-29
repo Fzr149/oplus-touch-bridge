@@ -1,4 +1,4 @@
-name: touch-hal-bridge
+name: touch-hal
 on:
   push:
   workflow_dispatch:
@@ -35,21 +35,18 @@ jobs:
               bstatus_t (*wrhdr)(AParcel*, const AStatus*);
               AStatus* (*stok)(void);
               void (*stdel)(AStatus*);
-              int32_t (*cpid)(void);
-              uint32_t (*cuid)(void);
           } B;
 
           static const char DESC[] = "vendor.oplus.hardware.touch.IOplusTouch";
           static const char INST[] = "vendor.oplus.hardware.touch.IOplusTouch/default";
           static const char HASH[] = "ef41c5fab372bb5ad6a417f606845c87cf0e9b17";
-          static const char TAG[] = "touch-bridge";
+          #define lg(...) __android_log_print(ANDROID_LOG_ERROR, "OplusTouchHal", __VA_ARGS__)
 
           enum {
               T_INIT = 1, T_SUP, T_READ, T_WRITE, T_BT, T_ONEWAY, T_NOTIFY, T_REG, T_UNREG,
               T_HASH = 0xfffffe, T_VER = 0xffffff
           };
 
-          static const char* root = "";
           static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
           static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
           static uint32_t mask;
@@ -69,120 +66,11 @@ jobs:
           static char evpath[360], evsys[360];
           static int hasxt;
           static int ufd = -1;
-          static unsigned char seen[1024];
           static unsigned char xts[64];
           static char c26[16] = "0", c5[16] = "0", c183[16] = "0";
-          static char invstr[900];
           static int touched;
-          static const char* SPATH[] = {"/data/system/touchbridge.state", "/data/vendor/touchbridge.state", "/data/local/tmp/.touchbridge.state", NULL};
+          static const char* SPATH[] = {"/data/system/oplus_touch.state", "/data/vendor/oplus_touch.state", "/data/local/tmp/.oplus_touch.state", NULL};
           static const char GNODE[] = "/sys/bus/i2c/devices/1-0038/fts_gesture_mode";
-
-          static void xtinv(char* o, size_t n);
-          static void lg(const char* f, ...);
-
-          static const struct { int f; const char* n; } FN[] = {
-              {1, "double_tap_enable"},
-              {2, "coordinate"},
-              {3, "baseline_test"},
-              {4, "calibration"},
-              {5, "oplus_tp_direction"},
-              {6, "oplus_tp_limit_whitelist"},
-              {7, "oplus_tp_limit_enable"},
-              {8, "kernel_grip_handle"},
-              {9, "report_rate_white_list"},
-              {10, "charge_detect"},
-              {11, "wireless_charge_detect"},
-              {12, "headset_detect"},
-              {13, "black_screen_test"},
-              {14, "baseline_result"},
-              {15, "black_screen_result"},
-              {16, "tp_aging_test"},
-              {17, "debug_info/delta"},
-              {18, "debug_info/baseline"},
-              {19, "earsense/hover_selfdata"},
-              {20, "debug_info/health_monitor"},
-              {21, "double_tap_enable_indep"},
-              {22, "oplus_optimized_time"},
-              {23, "kernel_grip_default_para"},
-              {24, "smooth_level"},
-              {25, "sensitive_level"},
-              {661, "force_water_mode"},
-              {179, "diaphragm_touch"},
-              {26, "game_switch_enable"},
-              {27, "ps_status"},
-              {28, "glove_mode_enable"},
-              {29, "report_point_first"},
-              {30, "fd_touch_count"},
-              {31, "fp_enable"},
-              {34, "tpedge_limit_enable"},
-              {35, "tp_switch_dead_zone"},
-              {36, "tp_switch_corner_dead_l_zone"},
-              {37, "tp_switch_corner_dead_p_zone"},
-              {32, "pencil_connected"},
-              {38, "pencil_control"},
-              {170, "pencil_opp"},
-              {39, "gesture_support"},
-              {167, "palm_to_sleep"},
-              {171, "reclining_mode"},
-              {172, "aiunit_game_info"},
-              {173, "game_status"},
-              {180, "waterproof"},
-              {181, "tp_fw_update"},
-              {182, "report_rate"},
-              {183, "game_mode"},
-              {184, "high_frame_enable"},
-              {185, "fingerprint_active"},
-              {160, "debug_level"},
-              {161, "debug_info/main_register"},
-              {162, "debug_info/self_delta"},
-              {163, "debug_info/self_raw"},
-              {164, "debug_info/data_limit"},
-              {165, "debug_info/reserve"},
-              {40, "color_ctrl"},
-              {41, "temperature"},
-              {42, "voltage"},
-              {43, "cover_color"},
-              {44, "ave_aging_vol"},
-              {80, "audio_mainboard"},
-              {81, "distribution"},
-              {83, "lcd"},
-              {84, "mainboard"},
-              {85, "tp"},
-              {120, "hall_data"},
-              {121, "hall_data_calib"},
-              {122, "tri_state"},
-              {166, "pencil_healthinfo"},
-              {200, "kpdmcu_fw_check"},
-              {201, "kpdmcu_fw_update"},
-              {202, "kbd_touch_status"},
-              {178, "tcm_hbp0"},
-              {0, NULL}
-          };
-
-          static const char* fname(int f)
-          {
-              int i;
-              for (i = 0; FN[i].n; i++)
-                  if (FN[i].f == f) return FN[i].n;
-              return "unknown";
-          }
-
-          static void once(int f, const char* what)
-          {
-              if (f < 0 || f > 1023 || seen[f]) return;
-              seen[f] = 1;
-              lg("unmapped node flag %d (%s) %s", f, fname(f), what);
-          }
-
-          static void lg(const char* f, ...)
-          {
-              char b[900];
-              va_list a;
-              va_start(a, f);
-              vsnprintf(b, sizeof b, f, a);
-              va_end(a);
-              __android_log_print(ANDROID_LOG_INFO, TAG, "%s", b);
-          }
 
           static long pl(const char* k, long d, int base)
           {
@@ -251,20 +139,6 @@ jobs:
               return 0;
           }
 
-          static void lsdir(const char* d, char* o, size_t n)
-          {
-              DIR* dp = opendir(d);
-              struct dirent* e;
-              size_t l = strlen(o);
-              if (!dp) return;
-              while ((e = readdir(dp)) != NULL) {
-                  if (e->d_name[0] == '.') continue;
-                  if (l + strlen(e->d_name) + 2 >= n) break;
-                  l += (size_t)snprintf(o + l, n - l, "%s ", e->d_name);
-              }
-              closedir(dp);
-          }
-
           static void discover(void)
           {
               int i, best = 0;
@@ -276,25 +150,25 @@ jobs:
                   DIR* dp;
                   struct dirent* e;
                   int score;
-                  snprintf(p, sizeof p, "%s/sys/class/input/input%d/name", root, i);
+                  snprintf(p, sizeof p, "/sys/class/input/input%d/name", i);
                   if (!rdf(p, nm, sizeof nm) || !nameok(nm)) continue;
-                  snprintf(p, sizeof p, "%s/sys/class/input/input%d/capabilities/abs", root, i);
+                  snprintf(p, sizeof p, "/sys/class/input/input%d/capabilities/abs", i);
                   score = cap(p, 53) ? 2 : 1;
                   if (score <= best) continue;
-                  snprintf(q, sizeof q, "%s/sys/class/input/input%d", root, i);
+                  snprintf(q, sizeof q, "/sys/class/input/input%d", i);
                   dp = opendir(q);
                   if (!dp) continue;
                   while ((e = readdir(dp)) != NULL) {
                       if (!strncmp(e->d_name, "event", 5)) {
                           best = score;
-                          snprintf(evpath, sizeof evpath, "%s/dev/input/%s", root, e->d_name);
+                          snprintf(evpath, sizeof evpath, "/dev/input/%s", e->d_name);
                           snprintf(evsys, sizeof evsys, "%s", q);
                           break;
                       }
                   }
                   closedir(dp);
               }
-              snprintf(p, sizeof p, "%s/dev/xiaomi-touch", root);
+              snprintf(p, sizeof p, "/dev/xiaomi-touch");
               hasxt = access(p, F_OK) == 0;
               pthread_mutex_unlock(&dmu);
           }
@@ -305,43 +179,6 @@ jobs:
               snprintf(p, n, "%s", evpath);
               snprintf(sy, m, "%s", evsys);
               pthread_mutex_unlock(&dmu);
-          }
-
-          static void dumpnodes(void)
-          {
-              char line[900], d[760];
-              DIR* dp;
-              struct dirent* e;
-              lg("touch evdev=%s xiaomi-touch=%d", evpath[0] ? evpath : "none", hasxt);
-              xtinv(line, sizeof line);
-              snprintf(invstr, sizeof invstr, "%s", line);
-              lg("xiaomi-touch modes (mode:cur/def/min/max): %s", line[0] ? line : "none");
-              snprintf(d, sizeof d, "%s/sys/class/touch", root);
-              dp = opendir(d);
-              if (dp) {
-                  while ((e = readdir(dp)) != NULL) {
-                      if (e->d_name[0] == '.') continue;
-                      line[0] = 0;
-                      snprintf(d, sizeof d, "%s/sys/class/touch/%s", root, e->d_name);
-                      lsdir(d, line, sizeof line);
-                      lg("class/touch/%s: %s", e->d_name, line);
-                  }
-                  closedir(dp);
-              }
-              if (evsys[0]) {
-                  char v1[64], v2[64];
-                  line[0] = 0;
-                  snprintf(d, sizeof d, "%s/device", evsys);
-                  lsdir(d, line, sizeof line);
-                  lg("input device: %s", line);
-                  v1[0] = 0;
-                  v2[0] = 0;
-                  snprintf(d, sizeof d, "%s/device/fts_gesture_mode", evsys);
-                  rdf(d, v1, sizeof v1);
-                  snprintf(d, sizeof d, "%s/device/fts_gesture_bm", evsys);
-                  rdf(d, v2, sizeof v2);
-                  lg("fts_gesture_mode=[%s] fts_gesture_bm=[%s]", v1, v2);
-              }
           }
 
           static int synset(int v)
@@ -372,7 +209,7 @@ jobs:
               int buf[512];
               char p[200];
               int fd, r;
-              snprintf(p, sizeof p, "%s/dev/xiaomi-touch", root);
+              snprintf(p, sizeof p, "/dev/xiaomi-touch");
               fd = open(p, O_RDWR | O_CLOEXEC);
               if (fd < 0) return -1;
               memset(buf, 0, sizeof buf);
@@ -387,81 +224,59 @@ jobs:
 
           static int xtset(int mode, int v) { return xtio(0, mode, v, NULL); }
 
-          static void xtinv(char* o, size_t n)
+          static int xtget(int cmd, int mode)
           {
-              int m, c, d, lo, hi;
-              size_t l = 0;
-              o[0] = 0;
-              if (!hasxt) return;
-              for (m = 0; m < 64 && l + 40 < n; m++) {
-                  if (xtio(1, m, 0, &c) < 0) continue;
-                  if (xtio(2, m, 0, &d) < 0) d = 0;
-                  if (xtio(3, m, 0, &lo) < 0) lo = 0;
-                  if (xtio(4, m, 0, &hi) < 0) hi = 0;
-                  if (!c && !d && !lo && !hi) continue;
-                  if (c == -1 && d == -1 && lo == -1 && hi == -1) continue;
+              int v;
+              return xtio(cmd, mode, 0, &v) < 0 ? 0 : v;
+          }
+
+          static void xtprobe(void)
+          {
+              static const int modes[] = {0, 8, 14};
+              for (int i = 0; hasxt && i < 3; i++) {
+                  int m = modes[i], cur, def, lo, hi;
+                  if (xtio(1, m, 0, &cur) < 0) continue;
+                  def = xtget(2, m);
+                  lo = xtget(3, m);
+                  hi = xtget(4, m);
+                  if ((!cur && !def && !lo && !hi) || (cur == -1 && def == -1 && lo == -1 && hi == -1)) continue;
                   xts[m] = 1;
-                  l += (size_t)snprintf(o + l, n - l, "%d:%d/%d/%d/%d ", m, c, d, lo, hi);
               }
           }
 
-          static int gmset(const char* p, int on, char* rb, size_t n)
+          static int gmset(const char* p, int on)
           {
-              char* q;
-              rb[0] = 0;
               if (!p[0] || access(p, W_OK) != 0) return -1;
-              if (wrf(p, on ? "1" : "0") != 0) return -2;
-              if (rdf(p, rb, n))
-                  for (q = rb; *q; q++)
-                      if (*q == '\n') *q = ' ';
-              return 0;
+              return wrf(p, on ? "1" : "0") ? -2 : 0;
           }
 
-          static int nodeset(int on)
+          static void nodeset(int on)
           {
               static const char* nw[] = {"/sys/touchscreen/double_tap", "/proc/tp_gesture",
                                          "/proc/touchpanel/double_tap_enable", NULL};
-              char p[200];
-              int i, n = 0;
-              for (i = 0; nw[i]; i++) {
-                  snprintf(p, sizeof p, "%s%s", root, nw[i]);
-                  if (access(p, W_OK) == 0 && wrf(p, on ? "1" : "0") == 0) n++;
-              }
-              return n;
+              for (int i = 0; nw[i]; i++)
+                  if (access(nw[i], W_OK) == 0) wrf(nw[i], on ? "1" : "0");
           }
 
           static void applyhw(int on)
           {
-              int rs = -9, rx = -9, rn;
-              if (pl("vendor.touchbridge.syn", 1, 10)) rs = synset(on ? 5 : 4);
-              if (hasxt && xts[14] && pl("vendor.touchbridge.xt", 1, 10)) rx = xtset(14, on);
-              rn = nodeset(on);
+              if (pl("vendor.oplus_touch.syn", 1, 10)) synset(on ? 5 : 4);
+              if (hasxt && xts[14] && pl("vendor.oplus_touch.xt", 1, 10)) xtset(14, on);
+              nodeset(on);
               pthread_mutex_lock(&mu);
               gwant = on;
               pthread_cond_signal(&gcv);
               pthread_mutex_unlock(&mu);
-              lg("dt2w=%d syn=%d xt=%d nodes=%d", on, rs, rx, rn);
           }
 
           static void persist(int on)
           {
-              char p[300];
-              int i, ok = 0;
-              for (i = 0; SPATH[i]; i++) {
-                  int fd;
-                  ssize_t r;
-                  snprintf(p, sizeof p, "%s%s", root, SPATH[i]);
-                  fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-                  if (fd < 0) {
-                      lg("state open %s errno=%d", SPATH[i], errno);
-                      continue;
-                  }
-                  r = write(fd, on ? "1\n" : "0\n", 2);
+              for (int i = 0; SPATH[i]; i++) {
+                  int fd = open(SPATH[i], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                  if (fd < 0) continue;
+                  (void)!write(fd, on ? "1\n" : "0\n", 2);
                   close(fd);
-                  if (r == 2) ok++;
-                  else lg("state write %s errno=%d", SPATH[i], errno);
               }
-              lg("state saved %d paths_ok=%d", on, ok);
           }
 
           static int loadstate(void)
@@ -471,7 +286,7 @@ jobs:
               long best = -1;
               int i, r = -1;
               for (i = 0; SPATH[i]; i++) {
-                  snprintf(p, sizeof p, "%s%s", root, SPATH[i]);
+                  snprintf(p, sizeof p, "%s", SPATH[i]);
                   if (stat(p, &st) != 0 || !rdf(p, v, sizeof v) || !v[0]) continue;
                   if ((long)st.st_mtime > best) {
                       best = (long)st.st_mtime;
@@ -496,7 +311,6 @@ jobs:
                   savereq = -1;
                   pthread_mutex_unlock(&mu);
                   if (doit) {
-                      lg("apply dt2w=%d", v);
                       applyhw(v);
                       pthread_mutex_lock(&mu);
                       have = v;
@@ -511,18 +325,13 @@ jobs:
           {
               (void)a;
               for (;;) {
-                  char p[420], gb[64], ep[360], es[360];
-                  int v, r = -1, k, nw;
-                  long ms;
-                  struct timespec t0, t1;
+                  char p[420], ep[360], es[360];
+                  int v, r, k, nw;
                   pthread_mutex_lock(&mu);
                   while (gwant < 0) pthread_cond_wait(&gcv, &mu);
                   v = gwant;
                   gwant = -1;
                   pthread_mutex_unlock(&mu);
-                  lg("fts_gesture_mode write %d", v);
-                  clock_gettime(CLOCK_MONOTONIC, &t0);
-                  gb[0] = 0;
                   for (k = 0; k < 40; k++) {
                       evget(ep, sizeof ep, es, sizeof es);
                       if (!es[0]) {
@@ -532,12 +341,9 @@ jobs:
                       r = -1;
                       if (es[0]) {
                           snprintf(p, sizeof p, "%s/device/fts_gesture_mode", es);
-                          r = gmset(p, v, gb, sizeof gb);
+                          r = gmset(p, v);
                       }
-                      if (r) {
-                          snprintf(p, sizeof p, "%s%s", root, GNODE);
-                          r = gmset(p, v, gb, sizeof gb);
-                      }
+                      if (r) r = gmset(GNODE, v);
                       if (!r) break;
                       usleep(500000);
                       pthread_mutex_lock(&mu);
@@ -545,9 +351,6 @@ jobs:
                       pthread_mutex_unlock(&mu);
                       if (nw) break;
                   }
-                  clock_gettime(CLOCK_MONOTONIC, &t1);
-                  ms = (long)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
-                  lg("fts_gesture_mode=%d rc=%d [%s] tries=%d %ldms", v, r, gb, k + 1, ms);
               }
               return NULL;
           }
@@ -621,10 +424,10 @@ jobs:
               struct uinput_setup s;
               char p[200];
               if (ufd >= 0) return;
-              snprintf(p, sizeof p, "%s/dev/uinput", root);
+              snprintf(p, sizeof p, "/dev/uinput");
               ufd = open(p, O_WRONLY | O_CLOEXEC);
               if (ufd < 0) {
-                  snprintf(p, sizeof p, "%s/dev/input/uinput", root);
+                  snprintf(p, sizeof p, "/dev/input/uinput");
                   ufd = open(p, O_WRONLY | O_CLOEXEC);
               }
               if (ufd < 0) return;
@@ -650,8 +453,7 @@ jobs:
               e[2].type = EV_KEY;
               e[2].code = KEY_WAKEUP;
               e[3].type = EV_SYN;
-              if (w >= 0 && write(w, e, sizeof e) == (ssize_t)sizeof e) lg("wake injected via %s", viafts ? "evdev" : "uinput");
-              else lg("wake inject failed");
+              if (w >= 0) (void)!write(w, e, sizeof e);
           }
 
           static int want(void)
@@ -681,7 +483,6 @@ jobs:
               }
               fd = open(ep, O_RDWR | O_CLOEXEC);
               if (fd < 0) {
-                  lg("doze monitor: open failed");
                   pthread_mutex_lock(&mu);
                   if (gen == g0) dozewant = 0;
                   pthread_mutex_unlock(&mu);
@@ -691,13 +492,12 @@ jobs:
               snprintf(c, sizeof c, "%s/capabilities/key", es);
               viafts = cap(c, KEY_WAKEUP);
               if (!viafts) uopen();
-              need = (int)pl("vendor.touchbridge.doze_taps", 2, 10);
+              need = (int)pl("vendor.oplus_touch.doze_taps", 2, 10);
               memset(&t, 0, sizeof t);
               p[0].fd = fd;
               p[0].events = POLLIN;
               p[1].fd = efd;
               p[1].events = POLLIN;
-              lg("doze monitor on, taps=%d", need);
               while (want()) {
                   int r;
                   p[0].revents = 0;
@@ -731,12 +531,9 @@ jobs:
               }
               close(fd);
               if (err) {
-                  lg("doze monitor stopped on error");
                   pthread_mutex_lock(&mu);
                   if (gen == g0) dozewant = 0;
                   pthread_mutex_unlock(&mu);
-              } else {
-                  lg("doze monitor off");
               }
           }
 
@@ -765,17 +562,17 @@ jobs:
               }
           }
 
-          static uint32_t dtm(void) { return (uint32_t)pl("vendor.touchbridge.dt2w_mask", 2, 16); }
-          static uint32_t zm(void) { return (uint32_t)pl("vendor.touchbridge.doze_mask", 0x10000, 16); }
+          static uint32_t dtm(void) { return (uint32_t)pl("vendor.oplus_touch.dt2w_mask", 2, 16); }
+          static uint32_t zm(void) { return (uint32_t)pl("vendor.oplus_touch.doze_mask", 0x10000, 16); }
 
           static int ready(void)
           {
               char v[96];
               struct timespec ts;
-              if (!pl("vendor.touchbridge.gate", 1, 10)) return 1;
+              if (!pl("vendor.oplus_touch.gate", 1, 10)) return 1;
               if (__system_property_get("sys.user.0.ce_available", v) > 0 && !strcmp(v, "true")) return 1;
               clock_gettime(CLOCK_BOOTTIME, &ts);
-              return ts.tv_sec >= pl("vendor.touchbridge.gate_secs", 300, 10);
+              return ts.tv_sec >= pl("vendor.oplus_touch.gate_secs", 300, 10);
           }
 
           static int bootdone(void)
@@ -784,7 +581,7 @@ jobs:
               return __system_property_get("sys.boot_completed", v) > 0 && !strcmp(v, "1");
           }
 
-          static void reassert(const char* why)
+          static void reassert(void)
           {
               int w;
               pthread_mutex_lock(&mu);
@@ -794,7 +591,6 @@ jobs:
                   pthread_cond_signal(&acv);
               }
               pthread_mutex_unlock(&mu);
-              lg("reassert dt2w=%d (%s)", w, why);
           }
 
           static void adopt(int ls)
@@ -803,8 +599,8 @@ jobs:
               pthread_mutex_lock(&mu);
               if (!touched) {
                   saved = ls;
-                  w = ls >= 0 ? ls : (pl("vendor.touchbridge.dt2w_default", 1, 10) ? 1 : 0);
-              if (pl("persist.vendor.touchbridge.hwonly", 0, 10)) w = 1;
+                  w = ls >= 0 ? ls : (pl("vendor.oplus_touch.dt2w_default", 1, 10) ? 1 : 0);
+                  if (pl("persist.vendor.oplus_touch.hwonly", 0, 10)) w = 1;
                   pref = w;
                   if (w) mask |= dtm();
                   else mask &= ~dtm();
@@ -814,7 +610,6 @@ jobs:
                   }
               }
               pthread_mutex_unlock(&mu);
-              lg("boot state dt2w=%d (%s)", dwant, ls < 0 ? "default" : "saved");
           }
 
           static void* loader(void* a)
@@ -838,13 +633,13 @@ jobs:
               (void)a;
               for (i = 0; i < 240 && !bootdone(); i++) usleep(500000);
               sleep(2);
-              reassert("boot_completed");
+              reassert();
               sleep(8);
-              reassert("boot+10s");
+              reassert();
               for (i = 0; i < 600 && !ready(); i++) usleep(500000);
-              reassert("unlocked");
+              reassert();
               sleep(5);
-              reassert("unlocked+5s");
+              reassert();
               return NULL;
           }
 
@@ -854,7 +649,6 @@ jobs:
               if (f == 1 || f == 2 || f == 21 || f == 39) return 1;
               if ((f == 26 || f == 183) && xts[0]) return 1;
               if (f == 5 && xts[8]) return 1;
-              once(f, "(support probe)");
               return -1;
           }
 
@@ -876,7 +670,6 @@ jobs:
                   snprintf(o, n, "%s", c5);
               } else {
                   snprintf(o, n, "0");
-                  once(f, "(read)");
               }
               pthread_mutex_unlock(&mu);
           }
@@ -889,8 +682,6 @@ jobs:
                       dwant = on;
                       touched = 1;
                       pthread_cond_signal(&acv);
-                  } else {
-                      lg("dt2w off request deferred until unlock (keeping %d)", dwant);
                   }
               }
               if (on != saved && (on || rd)) {
@@ -900,10 +691,10 @@ jobs:
                   pthread_cond_signal(&acv);
               }
           }
-          
+
           static void apply(void)
           {
-              commit(pl("persist.vendor.touchbridge.hwonly", 0, 10) ? 1 : master && pref);
+              commit(pl("persist.vendor.oplus_touch.hwonly", 0, 10) ? 1 : master && pref);
           }
 
           static int dtset(void)
@@ -935,20 +726,13 @@ jobs:
 
           static void aodarm(void)
           {
-              int cur = -1;
-              errno = 0;
-              int set = xtset(11, 1);
-              int err = set ? errno : 0;
-              xtio(1, 11, 0, &cur);
-              lg("aod tap arm set=%d errno=%d mode11=%d", set, err, cur);
+              xtset(11, 1);
           }
 
           static int nwrite(int d, int f, const char* s)
           {
               unsigned long v;
               int dz, ap = -1;
-              uint32_t old;
-              int om;
               if (!s) return -1;
               if (d == 0 && f == 26) {
                   long g = strtol(s, NULL, 10);
@@ -956,7 +740,6 @@ jobs:
                   snprintf(c26, sizeof c26, "%d", g ? 1 : 0);
                   pthread_mutex_unlock(&mu);
                   if (xts[0]) xtset(0, g ? 1 : 0);
-                  lg("game_switch_enable=%d", g ? 1 : 0);
                   return (int)strlen(s);
               }
               if (d == 0 && f == 183) {
@@ -965,7 +748,6 @@ jobs:
                   snprintf(c183, sizeof c183, "%d", (int)g);
                   pthread_mutex_unlock(&mu);
                   if (xts[0]) xtset(0, g ? 1 : 0);
-                  lg("game_mode=%d", (int)g);
                   return (int)strlen(s);
               }
               if (d == 0 && f == 5) {
@@ -975,17 +757,11 @@ jobs:
                   snprintf(c5, sizeof c5, "%d", (int)g);
                   pthread_mutex_unlock(&mu);
                   if (xts[8]) xtset(8, m);
-                  lg("oplus_tp_direction=%d -> orientation %d", (int)g, m);
                   return (int)strlen(s);
               }
-              if (d != 0 || (f != 1 && f != 21)) {
-                  once(f, "(write)");
-                  return (int)strlen(s);
-              }
+              if (d != 0 || (f != 1 && f != 21)) return (int)strlen(s);
               v = strtoul(s, NULL, 10);
               pthread_mutex_lock(&mu);
-              old = mask;
-              om = master;
               if (f == 1) {
                   if (v == 0) master = 0;
                   else if (v == 1) master = 1;
@@ -1002,12 +778,9 @@ jobs:
                   }
                   if (mask & zm()) aodon = ap = 1;
               }
-              dz = (mask & zm()) != 0 && pl("vendor.touchbridge.doze_taps", 2, 10) > 0;
+              dz = (mask & zm()) != 0 && pl("vendor.oplus_touch.doze_taps", 2, 10) > 0;
               apply();
               setdoze(dz);
-              if (old != mask || om != master || pl("vendor.touchbridge.log", 0, 10))
-                  lg("write flag=%d val=%s mask %x->%x master=%d pref=%d uid=%d pid=%d", f, s, (unsigned)old,
-                     (unsigned)mask, master, pref, B.cuid ? (int)B.cuid() : -1, B.cpid ? (int)B.cpid() : -1);
               pthread_mutex_unlock(&mu);
               if (ap == 1) aodarm();
               return (int)strlen(s);
@@ -1052,21 +825,12 @@ jobs:
               switch (c) {
               case T_VER:
                   return rintr(out, 2);
-              case T_HASH: {
-                  char h[96];
+              case T_HASH:
                   r = okhdr(out);
                   if (r) return r;
-                  if (__system_property_get("vendor.touchbridge.hash", h) <= 0) snprintf(h, sizeof h, "%s", HASH);
-                  return B.wrstr(out, h, (int32_t)strlen(h));
-              }
+                  return B.wrstr(out, HASH, (int32_t)strlen(HASH));
               case T_INIT:
-              {
-                  char ep[360], es[360];
-                  evget(ep, sizeof ep, es, sizeof es);
-                  lg("initialize: evdev=%s xiaomi-touch=%d modes(mode:cur/def/min/max)=%s", ep[0] ? ep : "none",
-                     hasxt, invstr[0] ? invstr : "none");
-              }
-                  reassert("initialize");
+                  reassert();
                   return rintr(out, 0);
               case T_NOTIFY:
                   return rintr(out, 0);
@@ -1113,268 +877,19 @@ jobs:
               return p;
           }
 
-          typedef struct {
-              char name[72];
-              long long pst, act, tot;
-              long long cnt;
-          } ws_t;
-
-          static int wcmp(const void* a, const void* b)
-          {
-              const ws_t* x = a;
-              const ws_t* y = b;
-              if (x->pst != y->pst) return x->pst < y->pst ? 1 : -1;
-              if (x->act != y->act) return x->act < y->act ? 1 : -1;
-              return x->tot < y->tot ? 1 : (x->tot > y->tot ? -1 : 0);
-          }
-
-          static long long rll(const char* d, const char* n)
-          {
-              char p[800], v[64];
-              snprintf(p, sizeof p, "%s/%s", d, n);
-              return rdf(p, v, sizeof v) ? atoll(v) : -1;
-          }
-
-          static void dsline(void)
-          {
-              struct timespec b, m;
-              char p[300], s[32] = "?", g[64] = "?";
-              double bs, ms;
-              clock_gettime(CLOCK_BOOTTIME, &b);
-              clock_gettime(CLOCK_MONOTONIC, &m);
-              bs = b.tv_sec + b.tv_nsec / 1e9;
-              ms = m.tv_sec + m.tv_nsec / 1e9;
-              snprintf(p, sizeof p, "%s/sys/power/suspend_stats/success", root);
-              rdf(p, s, sizeof s);
-              snprintf(p, sizeof p, "%s%s", root, GNODE);
-              rdf(p, g, sizeof g);
-              printf("boot=%.1f mono=%.1f deepsleep=%.1f suspends=%s gesture=[%s]\n", bs, ms, bs - ms, s, g);
-              {
-                  static char r[4096] = "v15 last off: none (lock >30s, unlock, run again)";
-                  char sc[96] = "-";
-                  __system_property_get("debug.tracing.screen_state", sc);
-                  snprintf(p, sizeof p, "%s/data/local/tmp/tb_ds.txt", root);
-                  rdf(p, r, sizeof r);
-                  printf("%s\nscreen_state=%s\n", r, sc);
-              }
-          }
-
-          static void bm(double* b, double* m)
-          {
-              struct timespec x, y;
-              clock_gettime(CLOCK_BOOTTIME, &x);
-              clock_gettime(CLOCK_MONOTONIC, &y);
-              *b = x.tv_sec + x.tv_nsec / 1e9;
-              *m = y.tv_sec + y.tv_nsec / 1e9;
-          }
-
-          static long ws0[512], ws1[512];
-          static char wsn[512][48];
-
-          static void wssnap(long* ev)
-          {
-              int i;
-              char p[300], v[96];
-              for (i = 0; i < 512; i++) {
-                  ev[i] = -1;
-                  snprintf(p, sizeof p, "%s/sys/class/wakeup/wakeup%d/event_count", root, i);
-                  if (!rdf(p, v, sizeof v)) continue;
-                  ev[i] = atol(v);
-                  if (!wsn[i][0]) {
-                      snprintf(p, sizeof p, "%s/sys/class/wakeup/wakeup%d/name", root, i);
-                      if (rdf(p, v, sizeof v)) snprintf(wsn[i], sizeof wsn[i], "%.47s", v);
-                  }
-              }
-          }
-
-          static void abphase(FILE* o, const char* tag, int f, int s, int n, int secs)
-          {
-              double b0, m0, b1, m1, w, d;
-              int i, k;
-              char p[300];
-              snprintf(p, sizeof p, "%s%s", root, GNODE);
-              wrf(p, f ? "1" : "0");
-              synset(s ? 5 : 4);
-              nodeset(n);
-              sleep(2);
-              wssnap(ws0);
-              bm(&b0, &m0);
-              sleep((unsigned)secs);
-              bm(&b1, &m1);
-              wssnap(ws1);
-              w = b1 - b0;
-              d = (b1 - m1) - (b0 - m0);
-              fprintf(o, "== %s fts=%d syn=%d node=%d wall=%.0fs deepsleep=%.0fs (%.0f%%)\n", tag, f, s, n, w, d,
-                      w > 0 ? d * 100 / w : 0);
-              for (k = 0; k < 3; k++) {
-                  long best = 0;
-                  int bi = -1;
-                  for (i = 0; i < 512; i++) {
-                      long dd = (ws0[i] >= 0 && ws1[i] >= 0) ? ws1[i] - ws0[i] : 0;
-                      if (dd > best) {
-                          best = dd;
-                          bi = i;
-                      }
-                  }
-                  if (bi < 0) break;
-                  fprintf(o, "   +%ld %s\n", best, wsn[bi]);
-                  ws1[bi] = ws0[bi];
-              }
-              fflush(o);
-          }
-
-          static void ab(int secs)
-          {
-              FILE* o;
-              char p[300], v[96] = "?";
-              int nf, was;
-              if (secs < 10) secs = 20;
-              if (fork() != 0) {
-                  printf("ab started. screen OFF now, wait %ds, then: cat /data/local/tmp/ab.txt\n", 10 + 4 * (secs + 2) + 5);
-                  return;
-              }
-              setsid();
-              nf = open("/dev/null", O_RDWR);
-              if (nf >= 0) {
-                  dup2(nf, 0);
-                  dup2(nf, 1);
-                  dup2(nf, 2);
-              }
-              o = fopen("/data/local/tmp/ab.txt", "w");
-              if (!o) exit(1);
-              discover();
-              snprintf(p, sizeof p, "%s%s", root, GNODE);
-              rdf(p, v, sizeof v);
-              was = strstr(v, "On") != NULL;
-              fprintf(o, "start node=[%s]\n", v);
-              fflush(o);
-              sleep(10);
-              abphase(o, "P0 all-off", 0, 0, 0, secs);
-              abphase(o, "P1 fts", 1, 0, 0, secs);
-              abphase(o, "P2 fts+syn", 1, 1, 0, secs);
-              abphase(o, "P3 fts+syn+node", 1, 1, 1, secs);
-              wrf(p, was ? "1" : "0");
-              synset(was ? 5 : 4);
-              nodeset(was);
-              fprintf(o, "done restored=%d\n", was);
-              fclose(o);
-              exit(0);
-          }
-
-          static void kdiag(void)
-          {
-              static char ln[24][240];
-              char b[8192], p[200], s[512], w[64];
-              int n = 0, i, nd = 0, fd;
-              DIR* dp;
-              struct dirent* e;
-              fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-              if (fd >= 0) {
-                  for (;;) {
-                      char* m;
-                      char* nl;
-                      ssize_t r = read(fd, b, sizeof b - 1);
-                      if (r < 0 && errno == EPIPE) continue;
-                      if (r <= 0) break;
-                      b[r] = 0;
-                      m = strchr(b, ';');
-                      if (!m) continue;
-                      m++;
-                      nl = strchr(m, '\n');
-                      if (nl) *nl = 0;
-                      if (hasci(m, "freez") || hasci(m, "refusing") || hasci(m, "state:d") || hasci(m, "pm: ")) {
-                          snprintf(ln[n % 24], sizeof ln[0], "%s", m);
-                          n++;
-                      }
-                  }
-                  close(fd);
-              } else {
-                  printf("kmsg: open failed errno=%d\n", errno);
-              }
-              for (i = n > 24 ? n - 24 : 0; i < n; i++) printf("kmsg: %s\n", ln[i % 24]);
-              snprintf(p, sizeof p, "%s/proc", root);
-              dp = opendir(p);
-              while (dp && (e = readdir(dp)) != NULL && nd < 40) {
-                  DIR* td;
-                  struct dirent* te;
-                  if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
-                  snprintf(p, sizeof p, "%s/proc/%s/task", root, e->d_name);
-                  td = opendir(p);
-                  if (!td) continue;
-                  while ((te = readdir(td)) != NULL && nd < 40) {
-                      char *c1, *c2;
-                      if (te->d_name[0] < '1' || te->d_name[0] > '9') continue;
-                      snprintf(p, sizeof p, "%s/proc/%s/task/%s/stat", root, e->d_name, te->d_name);
-                      if (!rdf(p, s, sizeof s)) continue;
-                      c1 = strchr(s, '(');
-                      c2 = strrchr(s, ')');
-                      if (!c1 || !c2 || c2[1] != ' ' || c2[2] != 'D') continue;
-                      *c2 = 0;
-                      snprintf(p, sizeof p, "%s/proc/%s/task/%s/wchan", root, e->d_name, te->d_name);
-                      w[0] = 0;
-                      rdf(p, w, sizeof w);
-                      printf("Dstate pid=%s tid=%s comm=%s wchan=%s\n", e->d_name, te->d_name, c1 + 1, w);
-                      nd++;
-                  }
-                  closedir(td);
-              }
-              if (dp) closedir(dp);
-          }
-
-          static void diag(void)
-          {
-              static ws_t w[512];
-              char p[800], v[256];
-              int i, n = 0;
-              static const char* ss[] = {"success", "fail", "failed_prepare", "failed_suspend",
-                                         "failed_freeze", "last_failed_dev", "last_failed_errno", NULL};
-              discover();
-              dumpnodes();
-              dsline();
-              kdiag();
-              printf("evdev=%s xiaomi-touch=%d\n", evpath[0] ? evpath : "none", hasxt);
-              xtinv(v, sizeof v);
-              printf("xiaomi-touch modes (mode:cur/def/min/max): %s\n", v[0] ? v : "none");
-              for (i = 0; ss[i]; i++) {
-                  snprintf(p, sizeof p, "%s/sys/power/suspend_stats/%s", root, ss[i]);
-                  if (rdf(p, v, sizeof v)) printf("suspend_stats.%s=%s\n", ss[i], v);
-              }
-              snprintf(p, sizeof p, "%s/sys/power/wake_lock", root);
-              if (rdf(p, v, sizeof v)) printf("wake_lock=%s\n", v);
-              for (i = 0; i < 512 && n < 512; i++) {
-                  char d[760];
-                  snprintf(d, sizeof d, "%s/sys/class/wakeup/wakeup%d", root, i);
-                  snprintf(p, sizeof p, "%s/name", d);
-                  if (!rdf(p, v, sizeof v)) continue;
-                  snprintf(w[n].name, sizeof w[n].name, "%.70s", v);
-                  w[n].pst = rll(d, "prevent_suspend_time_ms");
-                  w[n].act = rll(d, "active_time_ms");
-                  w[n].tot = rll(d, "total_time_ms");
-                  w[n].cnt = rll(d, "wakeup_count");
-                  n++;
-              }
-              qsort(w, (size_t)n, sizeof w[0], wcmp);
-              for (i = 0; i < n && i < 12; i++)
-                  printf("ws prevent=%lld active=%lld total=%lld wakeups=%lld %s\n", w[i].pst, w[i].act,
-                         w[i].tot, w[i].cnt, w[i].name);
-          }
-
           static int scron(void)
           {
               char v[96], p[200];
               int s = 0;
               if (__system_property_get("debug.tracing.screen_state", v) > 0) s = atoi(v);
               if (s == 1 || s == 3 || s == 4) return 0;
-              snprintf(p, sizeof p, "%s/sys/class/backlight/panel0-backlight/brightness", root);
+              snprintf(p, sizeof p, "/sys/class/backlight/panel0-backlight/brightness");
               if (rdf(p, v, sizeof v) && v[0] == '0' && !v[1]) return 0;
               return 1;
           }
 
-          #ifndef DUMPSYS_PATH
           #define DUMPSYS_PATH "/system/bin/dumpsys"
-          #endif
 
-          /* dumpsys sensorservice restrict <allow> | enable */
           static int sop(const char* a, const char* b)
           {
               int s = 0;
@@ -1393,7 +908,6 @@ jobs:
               return WIFEXITED(s) ? WEXITSTATUS(s) : -1;
           }
 
-          /* 0 = safe, 1 = proximity wakelock held (call/VoIP), 2 = unknown */
           static int incall(void)
           {
               FILE* f = popen(DUMPSYS_PATH " power 2>/dev/null", "r");
@@ -1409,7 +923,6 @@ jobs:
               return !seen_sec ? 2 : held;
           }
 
-          /* wake-up proximity still running? */
           static int proxheld(void)
           {
               FILE* f = popen(DUMPSYS_PATH " sensorservice 2>/dev/null", "r");
@@ -1425,55 +938,14 @@ jobs:
               return held;
           }
 
-          static long suspends(void)
-          {
-              char p[200], v[32];
-              snprintf(p, sizeof p, "%s/sys/power/suspend_stats/success", root);
-              return rdf(p, v, sizeof v) ? atol(v) : 0;
-          }
-
-          static void report(double w, double d, long sus, int stuck, int res, int call, int rc)
-          {
-              static char s[1024];
-              char p[200];
-              int fd, i, k, n;
-              n = snprintf(s, sizeof s, "v19 off=%.0fs deepsleep=%.0fs (%.0f%%) suspends=+%ld prox_stuck=%d restrict=%d call=%d rc=%d\nwake:",
-                           w, d, w > 0 ? d * 100 / w : 0, sus, stuck, res, call, rc);
-              for (k = 0; k < 4; k++) {
-                  long best = 0;
-                  int bi = -1;
-                  for (i = 0; i < 512; i++) {
-                      long dd = (ws0[i] >= 0 && ws1[i] >= 0) ? ws1[i] - ws0[i] : 0;
-                      if (dd > best) {
-                          best = dd;
-                          bi = i;
-                      }
-                  }
-                  if (bi < 0) break;
-                  n += snprintf(s + n, sizeof s - (size_t)n, " +%ld %s |", best, wsn[bi]);
-                  ws1[bi] = ws0[bi];
-              }
-              n += snprintf(s + n, sizeof s - (size_t)n, "\n");
-              if (n >= (int)sizeof s) n = (int)sizeof s - 1;
-              lg("off=%.0f deepsleep=%.0f restrict=%d", w, d, res);
-              snprintf(p, sizeof p, "%s/data/local/tmp/tb_ds.txt", root);
-              fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-              if (fd < 0) return;
-              if (write(fd, s, (size_t)n) != n) lg("ds report write failed");
-              close(fd);
-          }
-
-          /* dt2w on + screen off: normally do nothing (listeners release proximity by themselves).
-             Only if wake-up proximity is still running 10 s and 15 s after screen off (or later),
-             put sensorservice in restricted mode until screen on. Skipped during calls.
-             usleep() is monotonic: never wakes a suspended device. */
           static void* aodtap(void* a)
           {
               long long last = 0;
               (void)a;
               for (;;) {
                   char ep[360], es[360];
-                  struct input_event e;
+                  struct input_event e[32];
+                  struct epoll_event pe;
                   evget(ep, sizeof ep, es, sizeof es);
                   int fd = ep[0] ? open(ep, O_RDONLY | O_CLOEXEC) : -1;
                   if (fd < 0) {
@@ -1481,31 +953,47 @@ jobs:
                       discover();
                       continue;
                   }
-                  while (read(fd, &e, sizeof e) == (ssize_t)sizeof e) {
-                      struct timespec ts;
-                      if (e.type != EV_KEY || e.value != 1 || e.code == BTN_TOUCH || e.code == BTN_TOOL_FINGER) continue;
-                      long sc = pl("debug.tracing.screen_state", 0, 10);
-                      pthread_mutex_lock(&mu);
-                      if (e.code == KEY_WAKEUP) ctype = 1;
-                      pthread_mutex_unlock(&mu);
-                      if (sc == 2) continue;
-                      lg("touch key=%d screen=%ld", e.code, sc);
-                      if (e.code != KEY_GOTO) continue;
-                      clock_gettime(CLOCK_BOOTTIME, &ts);
-                      long long now = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-                      if (now - last < 800) continue;
-                      last = now;
-                      wrf("/sys/power/wake_lock", "touchbridge_aod 3000000000");
-                      pthread_mutex_lock(&mu);
-                      ctype = 16;
-                      pthread_mutex_unlock(&mu);
-                      pid_t p = fork();
-                      if (p == 0) {
-                          execl("/system/bin/cmd", "cmd", "input", "keyevent", "134", (char*)NULL);
-                          _exit(127);
-                      }
-                      if (p > 0) waitpid(p, NULL, 0);
+                  int pfd = epoll_create1(EPOLL_CLOEXEC);
+                  memset(&pe, 0, sizeof pe);
+                  pe.events = EPOLLIN | EPOLLWAKEUP;
+                  if (pfd >= 0 && epoll_ctl(pfd, EPOLL_CTL_ADD, fd, &pe)) {
+                      close(pfd);
+                      pfd = -1;
                   }
+                  for (;;) {
+                      if (pfd >= 0) {
+                          int r = epoll_wait(pfd, &pe, 1, -1);
+                          if (r < 0 && errno == EINTR) continue;
+                          if (r <= 0) break;
+                      }
+                      ssize_t n = read(fd, e, sizeof e);
+                      if (n <= 0) break;
+                      for (ssize_t i = 0; i < n / (ssize_t)sizeof e[0]; i++) {
+                          struct timespec ts;
+                          if (e[i].type != EV_KEY || e[i].value != 1) continue;
+                          if (e[i].code != KEY_WAKEUP && e[i].code != KEY_GOTO) continue;
+                          long sc = pl("debug.tracing.screen_state", 0, 10);
+                          pthread_mutex_lock(&mu);
+                          if (e[i].code == KEY_WAKEUP) ctype = 1;
+                          pthread_mutex_unlock(&mu);
+                          if (sc == 2 || e[i].code != KEY_GOTO) continue;
+                          clock_gettime(CLOCK_BOOTTIME, &ts);
+                          long long now = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+                          if (now - last < 800) continue;
+                          last = now;
+                          wrf("/sys/power/wake_lock", "oplus_touch_aod 3000000000");
+                          pthread_mutex_lock(&mu);
+                          ctype = 16;
+                          pthread_mutex_unlock(&mu);
+                          pid_t p = fork();
+                          if (p == 0) {
+                              execl("/system/bin/cmd", "cmd", "input", "keyevent", "134", (char*)NULL);
+                              _exit(127);
+                          }
+                          if (p > 0) waitpid(p, NULL, 0);
+                      }
+                  }
+                  if (pfd >= 0) close(pfd);
                   close(fd);
                   sleep(1);
               }
@@ -1514,9 +1002,7 @@ jobs:
 
           static void* sleeper(void* a)
           {
-              double b0 = 0, m0 = 0, b1, m1;
-              long s0 = 0;
-              int off = 0, res = 0, call = 0, rc = 0, t = 0, hits = 0, dozen = 0, dt;
+              int off = 0, res = 0, t = 0, hits = 0, dozen = 0, dt;
               (void)a;
               while (!bootdone()) sleep(2);
               sop("enable", NULL);
@@ -1526,8 +1012,10 @@ jobs:
               for (;;) {
                   usleep(250000);
                   static long prevsc = 2;
+                  static int age = 0;
                   long sc = pl("debug.tracing.screen_state", 0, 10);
-                  if (sc != 2 && prevsc == 2 && aodon == 1) aodarm();
+                  age = sc != prevsc ? 0 : age + 1;
+                  if (aodon == 1 && (age == 0 || (sc != 2 && (age == 4 || age == 12 || age % 20 == 0)))) aodarm();
                   prevsc = sc;
                   if (sc == 2) dozen = 0;
                   else if (sc == 3 || sc == 4) dozen++;
@@ -1539,7 +1027,6 @@ jobs:
                       int w = dtset();
                       pthread_mutex_lock(&mu);
                       if (n == wgen) {
-                          lg("dt2w setting=%d mask=%x pref=%d", w, (unsigned)mask, pref);
                           if (w >= 0) {
                               pref = w;
                               pend = 0;
@@ -1562,101 +1049,36 @@ jobs:
                   if ((dt == 1 || dozen >= 8) && !scron()) {
                       if (!off) {
                           off = 1;
-                          res = call = rc = t = hits = 0;
-                          bm(&b0, &m0);
-                          s0 = suspends();
-                          wssnap(ws0);
+                          res = t = hits = 0;
                       }
                       t++;
                       if (!res && t >= 40 && (t - 40) % 20 == 0) {
                           if (!proxheld()) {
                               hits = 0;
-                          } else if (++hits >= 2 && !(call = incall())) {
-                              rc = sop("restrict", "com.android.server");
+                          } else if (++hits >= 2 && !incall()) {
+                              sop("restrict", "com.android.server");
                               res = 1;
-                              lg("proximity stuck, sensors restricted rc=%d", rc);
                           }
                       }
                   } else if (off) {
                       off = 0;
                       if (res) sop("enable", NULL);
-                      bm(&b1, &m1);
-                      if (b1 - b0 >= 30) {
-                          wssnap(ws1);
-                          report(b1 - b0, (b1 - m1) - (b0 - m0), suspends() - s0, hits >= 2, res, call, rc);
-                      }
                       res = 0;
                   }
               }
               return NULL;
           }
 
-          static void aodtest(void)
+          int main(void)
           {
-              int cur = -1, set, err, fd;
-              char ep[360], es[360], p[200], line[300];
-              struct timespec t0, t1;
-              discover();
-              evget(ep, sizeof ep, es, sizeof es);
-              snprintf(p, sizeof p, "%s/dev/xiaomi-touch", root);
-              errno = 0;
-              set = xtset(11, 1);
-              err = set ? errno : 0;
-              xtio(1, 11, 0, &cur);
-              printf("xiaomi-touch=%d set=%d errno=%d mode11=%d evdev=%s\n", access(p, F_OK) == 0, set, err, cur,
-                     ep[0] ? ep : "none");
-              printf("40s: screen off, wait 8s, tap once, wait 5s, tap once again, then screen on\n");
-              fflush(stdout);
-              wrf("/sys/power/wake_lock", "touchbridge_aodtest 45000000000");
-              fd = ep[0] ? open(ep, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
-              clock_gettime(CLOCK_BOOTTIME, &t0);
-              do {
-                  struct input_event e;
-                  while (fd >= 0 && read(fd, &e, sizeof e) == (ssize_t)sizeof e) {
-                      if (e.type != EV_KEY || e.value != 1 || e.code == BTN_TOUCH || e.code == BTN_TOOL_FINGER) continue;
-                      printf("key=%d screen=%ld\n", e.code, pl("debug.tracing.screen_state", 0, 10));
-                  }
-                  usleep(50000);
-                  clock_gettime(CLOCK_BOOTTIME, &t1);
-              } while (t1.tv_sec - t0.tv_sec < 40);
-              if (fd >= 0) close(fd);
-              xtio(1, 11, 0, &cur);
-              printf("mode11 after=%d\n--- kernel\n", cur);
-              FILE* f = popen("dmesg | grep -iE 'aod|gesture|xiaomi.?touch' | tail -n 25", "r");
-              if (!f) return;
-              while (fgets(line, sizeof line, f)) fputs(line, stdout);
-              pclose(f);
-          }
-
-          int main(int argc, char** argv)
-          {
-              const char* lib = getenv("TB_BINDER");
-              const char* r = getenv("TB_ROOT");
               void* h;
               AIBinder_Class* c;
               AIBinder* b;
               pthread_t th;
               bstatus_t st;
               int ls;
-              if (r) root = r;
-              if (argc > 1 && !strcmp(argv[1], "--ab")) {
-                  ab(argc > 2 ? atoi(argv[2]) : 40);
-                  return 0;
-              }
-              if (argc > 1 && !strcmp(argv[1], "--aod")) {
-                  aodtest();
-                  return 0;
-              }
-              if (argc > 1 && !strcmp(argv[1], "--ds")) {
-                  dsline();
-                  return 0;
-              }
-              if (argc > 1 && !strcmp(argv[1], "--diag")) {
-                  diag();
-                  return 0;
-              }
               signal(SIGPIPE, SIG_IGN);
-              h = dlopen(lib ? lib : "libbinder_ndk.so", RTLD_NOW);
+              h = dlopen("libbinder_ndk.so", RTLD_NOW);
               if (!h) {
                   lg("dlopen libbinder_ndk failed");
                   return 1;
@@ -1677,20 +1099,12 @@ jobs:
               B.wrhdr = sym(h, "AParcel_writeStatusHeader");
               B.stok = sym(h, "AStatus_newOk");
               B.stdel = sym(h, "AStatus_delete");
-              B.cpid = dlsym(h, "AIBinder_getCallingPid");
-              B.cuid = dlsym(h, "AIBinder_getCallingUid");
               if (!B.cdef || !B.bnew || !B.add || !B.rd32 || !B.wr32 || !B.rdstr || !B.wrstr || !B.rdbin ||
                   !B.decref || !B.wrhdr || !B.stok || !B.stdel || !B.setmax || !B.start || !B.join)
                   return 1;
               efd = eventfd(0, EFD_CLOEXEC);
               discover();
-              dumpnodes();
-              {
-                  char cx[128] = "?", pp[64];
-                  snprintf(pp, sizeof pp, "%s/proc/self/attr/current", root);
-                  rdf(pp, cx, sizeof cx);
-                  lg("start uid=%d gid=%d ctx=%s", (int)getuid(), (int)getgid(), cx);
-              }
+              xtprobe();
               ls = loadstate();
               adopt(ls);
               pthread_create(&th, NULL, applier, NULL);
@@ -1709,8 +1123,10 @@ jobs:
               }
               if (B.vintf) B.vintf(b);
               st = B.add(b, INST);
-              lg("registered %s status=%d", INST, (int)st);
-              if (st) return 1;
+              if (st) {
+                  lg("register %s status=%d", INST, (int)st);
+                  return 1;
+              }
               B.start();
               B.join();
               return 0;
@@ -1721,7 +1137,7 @@ jobs:
           NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}}"
           BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           INC=""
-          for h in stdio.h stdlib.h string.h unistd.h fcntl.h errno.h dirent.h pthread.h poll.h stdint.h stdbool.h ctype.h time.h signal.h stdarg.h dlfcn.h sys/ioctl.h sys/stat.h sys/types.h sys/eventfd.h sys/wait.h linux/input.h linux/uinput.h android/log.h sys/system_properties.h; do
+          for h in stdio.h stdlib.h string.h unistd.h fcntl.h errno.h dirent.h pthread.h poll.h stdint.h stdbool.h ctype.h time.h signal.h dlfcn.h sys/ioctl.h sys/stat.h sys/types.h sys/eventfd.h sys/epoll.h sys/wait.h linux/input.h linux/uinput.h android/log.h sys/system_properties.h; do
             INC="$INC -include $h"
           done
           "$BIN/aarch64-linux-android29-clang" -std=gnu17 -O2 -fPIE -pie -Wall -Wno-deprecated-declarations $INC src/touch.c -o out/vendor.oplus.hardware.touch-V2-service -ldl -llog
@@ -1742,7 +1158,7 @@ jobs:
               chown system system /sys/bus/i2c/devices/1-0038/fts_gesture_mode
               chmod 0664 /sys/bus/i2c/devices/1-0038/fts_gesture_mode
 
-          service oplus_touch_bridge /odm/bin/hw/vendor.oplus.hardware.touch-V2-service
+          service vendor.oplus.touch-default /odm/bin/hw/vendor.oplus.hardware.touch-V2-service
               class hal
               user root
               group root system input uhid
@@ -1769,12 +1185,12 @@ jobs:
           mkdir -p mod
           install -m 0755 out/vendor.oplus.hardware.touch-V2-service mod/touchhal
           cat > mod/module.prop <<'EOF'
-          id=touchbridge
-          name=Touch HAL Bridge topaz
-          version=19
-          versionCode=19
+          id=oplus_touch
+          name=Oplus Touch HAL topaz
+          version=20
+          versionCode=20
           author=fzr
-          description=IOplusTouch bridge for topaz ColorOS, bind mounted over the odm binary at boot
+          description=IOplusTouch HAL for topaz ColorOS
           EOF
           cat > mod/post-fs-data.sh <<'EOF'
           MODDIR=${0%/*}
@@ -1799,7 +1215,7 @@ jobs:
           cat > mod/service.sh <<'EOF'
           #!/system/bin/sh
           until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 2; done
-          for f in /data/system/touchbridge.state /data/vendor/touchbridge.state /data/local/tmp/.touchbridge.state; do
+          for f in /data/system/oplus_touch.state /data/vendor/oplus_touch.state /data/local/tmp/.oplus_touch.state; do
             [ -e $f ] || : > $f 2>/dev/null
             chown system:system $f 2>/dev/null
             chmod 0666 $f 2>/dev/null
@@ -1807,17 +1223,16 @@ jobs:
           sleep 3
           G=/sys/bus/i2c/devices/1-0038/fts_gesture_mode
           S=
-          for f in $(ls -t /data/system/touchbridge.state /data/vendor/touchbridge.state /data/local/tmp/.touchbridge.state 2>/dev/null); do
+          for f in $(ls -t /data/system/oplus_touch.state /data/vendor/oplus_touch.state /data/local/tmp/.oplus_touch.state 2>/dev/null); do
             [ -s $f ] && { S=$f; break; }
           done
           if [ -n "$S" ] && [ "$(cat $S)" = 1 ] && [ -w $G ]; then
             echo 1 > $G
-            log -t touch-bridge "service.sh: dt2w=1 reasserted ($(cat $G))"
           fi
           EOF
           chmod 0755 mod/service.sh
-          (cd mod && zip -q -r ../pkg/touchbridge-ksu.zip module.prop post-fs-data.sh service.sh touchhal)
+          (cd mod && zip -q -r ../pkg/oplus_touch-ksu.zip module.prop post-fs-data.sh service.sh touchhal)
       - uses: actions/upload-artifact@v4
         with:
-          name: touch-hal-bridge
+          name: touch-hal
           path: pkg
