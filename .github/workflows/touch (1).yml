@@ -938,6 +938,9 @@ jobs:
               return held;
           }
 
+          static pthread_mutex_t smu = PTHREAD_MUTEX_INITIALIZER;
+          static int limited, tapped;
+
           static void* aodtap(void* a)
           {
               long long last = 0;
@@ -982,6 +985,13 @@ jobs:
                           if (now - last < 800) continue;
                           last = now;
                           wrf("/sys/power/wake_lock", "oplus_touch_aod 3000000000");
+                          pthread_mutex_lock(&smu);
+                          int was = limited;
+                          if (was) sop("enable", NULL);
+                          limited = 0;
+                          tapped = 1;
+                          pthread_mutex_unlock(&smu);
+                          if (was) usleep(250000);
                           pthread_mutex_lock(&mu);
                           ctype = 16;
                           pthread_mutex_unlock(&mu);
@@ -1002,7 +1012,7 @@ jobs:
 
           static void* sleeper(void* a)
           {
-              int off = 0, res = 0, t = 0, hits = 0, dozen = 0, dt;
+              int off = 0, t = 0, hits = 0, dozen = 0, dt;
               (void)a;
               while (!bootdone()) sleep(2);
               sop("enable", NULL);
@@ -1049,21 +1059,31 @@ jobs:
                   if ((dt == 1 || dozen >= 8) && !scron()) {
                       if (!off) {
                           off = 1;
-                          res = t = hits = 0;
+                          t = hits = 0;
                       }
+                      pthread_mutex_lock(&smu);
+                      if (tapped) t = hits = 0;
+                      tapped = 0;
+                      pthread_mutex_unlock(&smu);
                       t++;
-                      if (!res && t >= 40 && (t - 40) % 20 == 0) {
+                      if (!limited && t >= 40 && (t - 40) % 20 == 0) {
                           if (!proxheld()) {
                               hits = 0;
                           } else if (++hits >= 2 && !incall()) {
-                              sop("restrict", "com.android.server");
-                              res = 1;
+                              pthread_mutex_lock(&smu);
+                              if (!tapped) {
+                                  sop("restrict", "com.android.server");
+                                  limited = 1;
+                              }
+                              pthread_mutex_unlock(&smu);
                           }
                       }
                   } else if (off) {
                       off = 0;
-                      if (res) sop("enable", NULL);
-                      res = 0;
+                      pthread_mutex_lock(&smu);
+                      if (limited) sop("enable", NULL);
+                      limited = 0;
+                      pthread_mutex_unlock(&smu);
                   }
               }
               return NULL;
@@ -1187,8 +1207,8 @@ jobs:
           cat > mod/module.prop <<'EOF'
           id=oplus_touch
           name=Oplus Touch HAL topaz
-          version=20
-          versionCode=20
+          version=21
+          versionCode=21
           author=fzr
           description=IOplusTouch HAL for topaz ColorOS
           EOF
